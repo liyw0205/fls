@@ -118,6 +118,8 @@ def initialize_startup_runtime(app):
 
 def create_app():
     app = Flask(__name__)
+    from .service_info import capture_runtime_info
+    app.config["NATIVE_MAINTENANCE_RUNTIME"] = capture_runtime_info()
 
     app.secret_key = get_persistent_secret_key()
     app.config["RESTORE_STARTUP_REQUEST_IDS"] = frozenset(backup_commit.pending(BASE_DIR))
