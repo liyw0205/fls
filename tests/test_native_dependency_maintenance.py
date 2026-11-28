@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -52,8 +54,16 @@ class DependencyMaintenanceTests(unittest.TestCase):
             }
             self.assertIsNotNone(entry["lease_fd"])
             api.RESTORE_DEPENDENCY_CLEANUP[helper.request_id] = entry
-            attempted = threading.Event()
+            attempted, blocked = threading.Event(), threading.Event()
             execute = api._execute_orphan_dependency_cleanup
+            try_lease = maintenance.try_process_lease
+
+            def observe_read_lease(*args, **kwargs):
+                fd = try_lease(*args, **kwargs)
+                if (threading.current_thread() is entry.get("watcher")
+                        and kwargs.get("shared") and fd is None):
+                    blocked.set()
+                return fd
 
             def observe(*args):
                 try:
@@ -64,7 +74,7 @@ class DependencyMaintenanceTests(unittest.TestCase):
             try:
                 with patch.object(api, "_execute_orphan_dependency_cleanup", side_effect=observe), patch.object(
                     api, "_cleanup_dependency_resources", wraps=api._cleanup_dependency_resources,
-                ) as cleanup:
+                ) as cleanup, patch.object(maintenance, "try_process_lease", side_effect=observe_read_lease):
                     api._start_dependency_cleanup_owner(app, helper.request_id, entry)
                     helper.wait_for(lambda: api._dependency_owner_kind(helper.request_id, helper.operation_id)
                                     == "cleanup_owner", "watcher did not become ready")
@@ -72,10 +82,12 @@ class DependencyMaintenanceTests(unittest.TestCase):
                     with maintenance.transaction(base):
                         _, receipt = api._dependency_receipt_state(helper.request_id)
                         intent = maintenance.request_cleanup(base, evidence, receipt, current["version"])
-                        self.assertTrue(attempted.wait(5), "watcher never saw the peer request")
+                        self.assertTrue(blocked.wait(5), "watcher never tried to read the peer request")
+                        self.assertFalse(attempted.is_set(), "watcher bypassed the peer publication transaction")
                         self.assertEqual(maintenance.read(base, helper.request_id, helper.operation_id), intent)
                         self.assertTrue(workspace.is_dir())
                     self.wait_finalized(helper, client, path, headers)
+                    self.assertTrue(attempted.is_set())
                     self.assertEqual(cleanup.call_count, 1)
                 final = maintenance.read(base, helper.request_id, helper.operation_id)
                 self.assertEqual(final["attempt_id"], intent["attempt_id"])
@@ -106,13 +118,12 @@ class DependencyMaintenanceTests(unittest.TestCase):
             }
             self.assertIsNotNone(entry["lease_fd"])
             api.RESTORE_DEPENDENCY_CLEANUP[helper.request_id] = entry
-            busy = maintenance.transaction(base)
-            held = False
+            busy_fd = None
 
             def fail_cleanup(_entry):
-                nonlocal held
-                busy.__enter__()
-                held = True
+                nonlocal busy_fd
+                busy_fd = api._try_process_lease(base / ".backup_native_dependency_maintenance.lock")
+                self.assertIsNotNone(busy_fd)
                 raise OSError("cleanup failed while acknowledgement is busy")
 
             observed = threading.Event()
@@ -149,18 +160,19 @@ class DependencyMaintenanceTests(unittest.TestCase):
                         _, receipt = api._dependency_receipt_state(helper.request_id)
                         intent = maintenance.request_cleanup(base, evidence, receipt, item["version"])
                     self.assertTrue(executed.wait(5), "watcher did not attempt cleanup")
-                    self.assertTrue(held)
+                    self.assertIsNotNone(busy_fd)
+                    with self.assertRaisesRegex(RuntimeError, "busy"):
+                        read(base, helper.request_id, helper.operation_id)
+                    api._release_process_lease(busy_fd)
+                    busy_fd = None
                     self.assertEqual(read(base, helper.request_id, helper.operation_id)["status"], "attempted")
-                    busy.__exit__(None, None, None)
-                    held = False
                     with patch.object(maintenance, "read", side_effect=observe):
                         self.assertTrue(observed.wait(5), "watcher did not observe the attempted request")
                     self.assertEqual(cleanup.call_count, 1)
                 self.assertTrue(workspace.is_dir())
                 self.assertEqual(read(base, helper.request_id, helper.operation_id)["attempt_id"], intent["attempt_id"])
             finally:
-                if held:
-                    busy.__exit__(None, None, None)
+                api._release_process_lease(busy_fd)
                 with api.RESTORE_LOCK:
                     api.RESTORE_DEPENDENCY_CLEANUP.pop(helper.request_id, None)
                     api._release_process_lease(entry.get("lease_fd"))
@@ -640,7 +652,7 @@ class DependencyMaintenanceTests(unittest.TestCase):
                         watcher.join(timeout=5)
                         self.assertFalse(watcher.is_alive(), "test cleanup owner did not retire")
 
-    def test_maintenance_intent_publication_keeps_open_reader_on_previous_snapshot(self):
+    def test_maintenance_intent_read_excludes_publication_until_snapshot_is_closed(self):
         with isolated_app() as (app, base):
             from fls_manager.routes.backup import dependency_maintenance as maintenance, native_api as api
 
@@ -649,10 +661,131 @@ class DependencyMaintenanceTests(unittest.TestCase):
             _, receipt = api._dependency_receipt_state(helper.request_id)
             with maintenance.transaction(base):
                 intent = maintenance.request_cleanup(base, evidence, receipt, item["version"])
-                path = maintenance._directory(base, helper.request_id, helper.operation_id) / "intent.json"
-                before = path.read_bytes()
-                with os.fdopen(api.open_receipt(path), "rb") as previous:
-                    following = maintenance.advance(base, intent, "attempted")
-                    self.assertEqual(previous.read(), before)
-                self.assertEqual(maintenance.read(base, helper.request_id, helper.operation_id), following)
-                self.assertEqual(following["status"], "attempted")
+            path = maintenance._directory(base, helper.request_id, helper.operation_id) / "intent.json"
+            opened, release, probed = threading.Event(), threading.Event(), threading.Event()
+            results, failures, probes = {}, [], []
+            open_receipt, try_lease = maintenance.directory_evidence.open_receipt, maintenance.try_process_lease
+
+            def hold_reader(*args, **kwargs):
+                fd = open_receipt(*args, **kwargs)
+                if threading.current_thread().name == "intent-test-reader" and args[0] == path:
+                    opened.set()
+                    if not release.wait(5):
+                        os.close(fd)
+                        raise AssertionError("reader publication barrier was not released")
+                return fd
+
+            def observe_writer(*args, **kwargs):
+                fd = try_lease(*args, **kwargs)
+                if threading.current_thread().name == "intent-test-writer":
+                    probes.append(fd is None)
+                    probed.set()
+                return fd
+
+            def read():
+                try:
+                    results["read"] = maintenance.read(base, helper.request_id, helper.operation_id)
+                except Exception as exc:
+                    failures.append(("read", repr(exc)))
+
+            def write():
+                try:
+                    with maintenance.transaction(base):
+                        results["write"] = maintenance.advance(base, intent, "attempted")
+                except Exception as exc:
+                    failures.append(("write", repr(exc)))
+
+            reader = threading.Thread(target=read, name="intent-test-reader")
+            writer = threading.Thread(target=write, name="intent-test-writer")
+            with patch.object(maintenance.directory_evidence, "open_receipt", side_effect=hold_reader), patch.object(
+                maintenance, "try_process_lease", side_effect=observe_writer,
+            ), patch.object(api.backup_commit, "_replace", wraps=api.backup_commit._replace) as durable_publish:
+                reader.start()
+                try:
+                    self.assertTrue(opened.wait(5), "original intent reader did not open")
+                    writer.start()
+                    self.assertTrue(probed.wait(5), "writer never attempted the transaction")
+                    self.assertTrue(probes[0], "writer acquired publication while the original reader was open")
+                    self.assertNotIn("write", results)
+                finally:
+                    release.set()
+                    reader.join(timeout=5)
+                    if writer.ident is not None:
+                        writer.join(timeout=5)
+                self.assertFalse(reader.is_alive())
+                self.assertFalse(writer.is_alive())
+                self.assertEqual(failures, [])
+                self.assertEqual(results["read"], intent)
+                self.assertEqual(results["write"]["status"], "attempted")
+                self.assertEqual(maintenance.read(base, helper.request_id, helper.operation_id), results["write"])
+                self.assertIn(path, [call.args[1] for call in durable_publish.call_args_list])
+
+    def test_shared_intent_reader_coordinates_with_peer_process_and_rejects_upgrade(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.backup import dependency_maintenance as maintenance
+
+            self.idle_orphan(app, base)
+            with maintenance.transaction(base):
+                pass
+            lock = base / ".backup_native_dependency_maintenance.lock"
+            before = lock.stat()
+            probe = (
+                "import json,sys\n"
+                "from fls_manager.backup_lease import try_process_lease,release_process_lease\n"
+                "shared=try_process_lease(sys.argv[1],create=False,shared=True)\n"
+                "exclusive=try_process_lease(sys.argv[1],create=False)\n"
+                "print(json.dumps([shared is not None,exclusive is None]))\n"
+                "release_process_lease(exclusive)\n"
+                "release_process_lease(shared)\n"
+            )
+            with maintenance.transaction(base, write=False):
+                with maintenance.transaction(base, write=False):
+                    with self.assertRaisesRegex(RuntimeError, "cannot be upgraded"):
+                        with maintenance.transaction(base):
+                            self.fail("shared intent reader upgraded its own lease")
+                    result = subprocess.run([sys.executable, "-c", probe, str(lock)],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), [True, True])
+            self.assertEqual((lock.stat().st_size, lock.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+            with maintenance.transaction(base):
+                pass
+
+    def test_intent_read_never_creates_or_repairs_missing_transaction_lock(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.backup import dependency_maintenance as maintenance, native_api as api
+
+            helper, client, headers, _, _, evidence = self.idle_orphan(app, base)
+            lock = base / ".backup_native_dependency_maintenance.lock"
+            before = set(base.rglob("*"))
+            self.assertIsNone(maintenance.read(base, helper.request_id, helper.operation_id))
+            self.assertEqual(set(base.rglob("*")), before)
+            self.assertFalse(lock.exists())
+            item = client.get(self.item(helper), headers=headers).json["dependency"]
+            _, receipt = api._dependency_receipt_state(helper.request_id)
+            with maintenance.transaction(base):
+                intent = maintenance.request_cleanup(base, evidence, receipt, item["version"])
+            lock.unlink()
+            before = set(base.rglob("*"))
+            with self.assertRaisesRegex(RuntimeError, "lock is missing"):
+                maintenance.read(base, helper.request_id, helper.operation_id)
+            self.assertEqual(set(base.rglob("*")), before)
+            self.assertFalse(lock.exists())
+            self.assertEqual(maintenance._read(base, helper.request_id, helper.operation_id), intent)
+
+    def test_busy_intent_transaction_never_enters_publication_body(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.backup import dependency_maintenance as maintenance, native_api as api
+
+            self.idle_orphan(app, base)
+            lock = base / ".backup_native_dependency_maintenance.lock"
+            fd = api._try_process_lease(lock)
+            self.assertIsNotNone(fd)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "busy"):
+                    with maintenance.transaction(base):
+                        self.fail("busy transaction entered publication body")
+            finally:
+                api._release_process_lease(fd)
+            with maintenance.transaction(base):
+                pass

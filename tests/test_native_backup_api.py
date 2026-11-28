@@ -894,8 +894,14 @@ class NativeBackupApiTests(unittest.TestCase):
                     }, headers=self.headers())
             self.assertTrue(response.json["restore"]["dependencies"]["cleanup_required"])
             record = native_api._read_native_restore(request_id)
-            entry = native_api.RESTORE_DEPENDENCY_CLEANUP.pop(request_id)
-            native_api._release_process_lease(entry["lease_fd"])
+            with native_api.RESTORE_LOCK:
+                entry = native_api.RESTORE_DEPENDENCY_CLEANUP.pop(request_id)
+                native_api._release_process_lease(entry["lease_fd"])
+                entry["lease_fd"] = None
+            watcher = entry.get("watcher")
+            if watcher is not None:
+                watcher.join(timeout=5)
+                self.assertFalse(watcher.is_alive(), "retired test owner still held a file descriptor")
             workspace = native_api.PREFLIGHT_WORK_DIR / record["dependency_workspace"]["name"]
             original = workspace.with_name(workspace.name + "-original")
             workspace.rename(original)

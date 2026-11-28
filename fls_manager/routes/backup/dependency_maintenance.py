@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -13,15 +14,41 @@ from ...backup_lease import try_process_lease, release_process_lease
 
 DIRECTORY_NAME = ".backup_native_dependency_maintenance"
 RECORD_LIMIT = 16 * 1024
+_TRANSACTIONS = threading.local()
 
 
 @contextmanager
-def transaction(base):
-    fd = try_process_lease(Path(base) / ".backup_native_dependency_maintenance.lock")
-    if fd is None:
-        raise RuntimeError("dependency maintenance request is busy")
+def transaction(base, *, write=True):
+    base = Path(base).resolve()
+    held = getattr(_TRANSACTIONS, "held", None)
+    if held is None:
+        held = _TRANSACTIONS.held = {}
+    if base in held:
+        if write and not held[base]:
+            raise RuntimeError("dependency maintenance read transaction cannot be upgraded")
+        yield True
+        return
+    fd = None
     try:
-        yield
+        deadline = time.monotonic() + 1
+        while fd is None:
+            try:
+                fd = try_process_lease(base / ".backup_native_dependency_maintenance.lock",
+                                       create=write, shared=not write)
+            except FileNotFoundError:
+                if write:
+                    raise
+                yield False
+                return
+            if fd is None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("dependency maintenance request is busy")
+                time.sleep(0.01)
+        held[base] = write
+        try:
+            yield True
+        finally:
+            held.pop(base, None)
     finally:
         release_process_lease(fd)
 
@@ -36,6 +63,17 @@ def _directory(base, request_id, operation_id, *, create=False):
 
 
 def read(base, request_id, operation_id):
+    directory = _directory(base, request_id, operation_id)
+    # Windows write-through replacement cannot overlap an open intent reader.
+    with transaction(base, write=False) as locked:
+        if not locked:
+            if backup_commit._identity(directory / "intent.json") is not None:
+                raise RuntimeError("dependency maintenance transaction lock is missing")
+            return None
+        return _read(base, request_id, operation_id)
+
+
+def _read(base, request_id, operation_id):
     directory = _directory(base, request_id, operation_id)
     encoded, _ = directory_evidence._bytes(directory / "intent.json", RECORD_LIMIT)
     if encoded is None:
