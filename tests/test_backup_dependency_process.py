@@ -36,11 +36,23 @@ def process_exited(pid):
     status = Path(f"/proc/{pid}/stat")
     try:
         return status.read_text().split(") ", 1)[1].split()[0] == "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return True
 
 
 class BackupDependencyProcessTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "procfs exit observations need POSIX")
+    def test_exit_probe_handles_a_process_disappearing_during_proc_read(self):
+        for error in (FileNotFoundError(), ProcessLookupError()):
+            with self.subTest(error=type(error).__name__), patch.object(Path, "read_text", side_effect=error):
+                self.assertTrue(process_exited(123))
+        with patch.object(Path, "read_text", side_effect=PermissionError("unverifiable process")):
+            with self.assertRaises(PermissionError):
+                process_exited(123)
+        for state, exited in (("S", False), ("R", False), ("Z", True)):
+            with self.subTest(state=state), patch.object(Path, "read_text", return_value=f"123 (fixture) {state} 1 123"):
+                self.assertEqual(process_exited(123), exited)
+
     def module(self):
         return runpy.run_path(str(PROCESS_FILE))
 
