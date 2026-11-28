@@ -88,6 +88,10 @@ def _active(history_id):
         fd = try_process_lease(directory / f"task-command-{history_id}.lock", create=False)
     except FileNotFoundError:
         return False
+    except PermissionError:
+        # Windows may deny opens while the old identity is pending deletion.
+        # An unreadable lease cannot prove that command resources are released.
+        return True
     if fd is None:
         return True
     release_process_lease(fd)

@@ -311,7 +311,7 @@ class NativeSourceJobsTests(unittest.TestCase):
                                      env=os.environ.copy())
             holder = None
             try:
-                self.assertEqual(owner.stdout.readline(), b"accepted\n")
+                self.assertEqual(owner.stdout.readline().strip(), b"accepted")
                 row = jobs._read("a" * 32)
                 script = (
                     "import pathlib,sys\n"
@@ -327,7 +327,7 @@ class NativeSourceJobsTests(unittest.TestCase):
                 )
                 holder = subprocess.Popen([sys.executable, "-u", "-c", script, str(root), row["gate_id"]],
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                self.assertEqual(holder.stdout.readline(), b"held\n")
+                self.assertEqual(holder.stdout.readline().strip(), b"held")
                 owner.kill()
                 owner.wait(timeout=10)
                 original = (jobs.STORE / ("request-" + "a" * 32 + ".json")).read_bytes()

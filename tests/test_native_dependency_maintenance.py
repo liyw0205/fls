@@ -2,6 +2,7 @@ import json
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from tests import test_backup_dependency_cleanup_workers as cleanup_tests
@@ -551,9 +552,25 @@ class DependencyMaintenanceTests(unittest.TestCase):
                 self.assertTrue(workspace.exists())
                 self.assertEqual(maintenance.read(base, helper.request_id, helper.operation_id)["attempt_id"], old["attempt_id"])
                 current = client.get(path, headers=headers).json["dependency"]
-                response = client.post(path + "/cleanup", json={"confirm": True, "version": current["version"]}, headers=headers)
-                self.assertEqual(response.status_code, 202, response.json)
-                self.wait_finalized(helper, client, path, headers)
+                from fls_manager import backup_commit
+                failures = []
+                with ExitStack() as observers:
+                    for module, name in ((backup_commit, "_replace"), (maintenance, "advance"),
+                                         (api, "_cleanup_dependency_resources"), (api, "_mark_restore_lease")):
+                        original = getattr(module, name)
+                        def observe(*args, _original=original, _name=name, **kwargs):
+                            try:
+                                return _original(*args, **kwargs)
+                            except Exception as exc:
+                                failures.append((_name, type(exc).__name__, getattr(exc, "winerror", None), str(exc)))
+                                raise
+                        observers.enter_context(patch.object(module, name, side_effect=observe))
+                    response = client.post(path + "/cleanup", json={"confirm": True, "version": current["version"]}, headers=headers)
+                    self.assertEqual(response.status_code, 202, response.json)
+                    try:
+                        self.wait_finalized(helper, client, path, headers)
+                    except AssertionError as exc:
+                        raise AssertionError(str(exc) + "; cleanup stages: " + repr(failures[-20:])) from exc
             finally:
                 with api.RESTORE_LOCK:
                     api.RESTORE_DEPENDENCY_CLEANUP.pop(helper.request_id, None)

@@ -39,6 +39,20 @@ for worker in threading.enumerate():
 
 
 class TaskExecutionWorkerTests(unittest.TestCase):
+    def test_unreadable_command_lease_blocks_new_execution_until_a_real_probe_succeeds(self):
+        with isolated_app() as (_, base):
+            from fls_manager import task_execution_coordination as execution
+
+            execution._write({"task_id": "a", "history_id": "a" * 32,
+                              "status": "success", "stop_requested": False})
+            lease = base / ".script_job_locks" / ("task-command-" + "a" * 32 + ".lock")
+            with patch.object(execution, "try_process_lease", side_effect=PermissionError("lease is pending deletion")):
+                snapshot = execution.execution_snapshot(["a"])
+                self.assertTrue(snapshot["a"]["active"])
+                self.assertEqual(snapshot["a"]["status"], "success")
+                self.assertFalse(lease.exists())
+            self.assertFalse(execution.execution_snapshot(["a"])["a"]["active"])
+
     @contextlib.contextmanager
     def worker(self, base):
         with tempfile.TemporaryFile() as errors:
