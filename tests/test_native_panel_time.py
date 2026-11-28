@@ -80,6 +80,10 @@ class NativePanelTimeTests(unittest.TestCase):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             response = client.get(self.path + "/" + request_id, headers=self.headers)
+            if response.status_code == 503 and response.json.get('error_code') == 'time_jobs_busy':
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                time.sleep(0.01)
+                continue
             self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
             if response.json["job"]["status"] not in ("accepted", "running") and not response.json["job"]["owner_active"]:
                 return response.json["job"]
@@ -460,3 +464,35 @@ class NativePanelTimeTests(unittest.TestCase):
                 self.assertEqual(client.post(self.path, headers=self.headers, json=following).status_code, 503)
                 save.assert_not_called()
                 reload.assert_not_called()
+
+    def test_wait_observes_transient_real_receipt_writer_busy_without_resubmitting(self):
+        with isolated_app() as (app, _root):
+            from fls_manager import time_jobs
+            from fls_manager.backup_lease import try_process_lease, release_process_lease
+
+            client = app.test_client()
+            data = self.data(client)
+            with patch('fls_manager.scheduler.reload_scheduler'):
+                self.assertEqual(client.post(self.path, headers=self.headers, json=data).status_code, 202)
+                self.wait(client)
+            lease = try_process_lease(time_jobs.LOCK, create=False)
+            self.assertIsNotNone(lease)
+            held = {'fd': lease, 'calls': 0}
+            original = time_jobs.get_request
+
+            def query(request_id):
+                held['calls'] += 1
+                try:
+                    return original(request_id)
+                finally:
+                    release_process_lease(held['fd'])
+                    held['fd'] = None
+
+            try:
+                with patch.object(time_jobs, 'get_request', side_effect=query), \
+                        patch.object(time_jobs, 'submit_request', side_effect=AssertionError('observer resubmitted')):
+                    result = self.wait(client)
+                    self.assertEqual(result['status'], 'completed')
+                    self.assertGreaterEqual(held['calls'], 2)
+            finally:
+                release_process_lease(held['fd'])
