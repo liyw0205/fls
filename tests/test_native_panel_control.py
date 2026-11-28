@@ -37,13 +37,15 @@ class NativePanelControlTests(unittest.TestCase):
                 self.assertFalse(client.get("/api/about/native/info").json["capabilities"]["panel_control"])
                 descriptor, identity = self.managed()
                 try:
-                    before = {str(path): (path.stat().st_mtime_ns, path.read_bytes())
+                    before = {str(path): (path.stat().st_mtime_ns, path.stat().st_size,
+                                          None if path.suffix == ".lock" else path.read_bytes())
                               for path in root.rglob("*") if path.is_file()}
                     for _ in range(2):
                         payload = client.get("/api/about/native/info").json
                         self.assertTrue(payload["capabilities"]["panel_control"])
                         self.assertEqual(payload["instance"], identity)
-                    self.assertEqual(before, {str(path): (path.stat().st_mtime_ns, path.read_bytes())
+                    self.assertEqual(before, {str(path): (path.stat().st_mtime_ns, path.stat().st_size,
+                                                         None if path.suffix == ".lock" else path.read_bytes())
                                              for path in root.rglob("*") if path.is_file()})
                     script.unlink()
                     self.assertFalse(client.get("/api/about/native/info").json["capabilities"]["panel_control"])
@@ -363,6 +365,6 @@ class NativePanelControlTests(unittest.TestCase):
                 command = run.call_args.args[0]
                 self.assertEqual(command[0], "/usr/bin/systemd-run")
                 self.assertIn("--service-type=exec", command)
-                self.assertIn("--setenv=FLS_BASE_DIR=" + str(root), command)
+                self.assertIn("--setenv=FLS_BASE_DIR=" + str(root.resolve()), command)
                 self.assertIn("panel_control_dispatch.py", command[-2])
                 popen.assert_not_called()
