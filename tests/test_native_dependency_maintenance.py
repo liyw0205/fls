@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 import unittest
@@ -605,7 +606,53 @@ class DependencyMaintenanceTests(unittest.TestCase):
                 row = maintenance.read(base, helper.request_id, helper.operation_id)
                 self.assertEqual(row["status"], "resources_cleaned" if after_replace else "failed")
                 current = client.get(path, headers=headers).json["dependency"]
-                response = client.post(path + "/cleanup", json={"confirm": True, "version": current["version"]}, headers=headers)
-                self.assertIn(response.status_code, (200, 202), response.json)
-                self.wait_finalized(helper, client, path, headers)
-                helper.assert_available(api)
+                failures = []
+                try:
+                    with ExitStack() as observers:
+                        for module, name in ((api.backup_commit, "_replace"), (api.backup_commit, "_rename"),
+                                             (maintenance, "_publish"), (maintenance, "finalize")):
+                            original_stage = getattr(module, name)
+
+                            def observe(*args, _original=original_stage, _name=name, **kwargs):
+                                try:
+                                    return _original(*args, **kwargs)
+                                except Exception as exc:
+                                    failures.append((_name, threading.current_thread().name, type(exc).__name__,
+                                                     getattr(exc, "winerror", None), str(exc)))
+                                    raise
+
+                            observers.enter_context(patch.object(module, name, side_effect=observe))
+                        response = client.post(path + "/cleanup", json={"confirm": True, "version": current["version"]}, headers=headers)
+                        self.assertIn(response.status_code, (200, 202), response.json)
+                        try:
+                            self.wait_finalized(helper, client, path, headers)
+                        except AssertionError as exc:
+                            raise AssertionError(str(exc) + "; finalization stages: " + repr(failures[-20:])) from exc
+                        helper.assert_available(api)
+                finally:
+                    with api.RESTORE_LOCK:
+                        entry = api.RESTORE_DEPENDENCY_CLEANUP.pop(helper.request_id, None)
+                        if entry is not None:
+                            api._release_process_lease(entry.get("lease_fd"))
+                            entry["lease_fd"] = None
+                    watcher = entry.get("watcher") if entry is not None else None
+                    if watcher is not None:
+                        watcher.join(timeout=5)
+                        self.assertFalse(watcher.is_alive(), "test cleanup owner did not retire")
+
+    def test_maintenance_intent_publication_keeps_open_reader_on_previous_snapshot(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.backup import dependency_maintenance as maintenance, native_api as api
+
+            helper, client, headers, _, _, evidence = self.idle_orphan(app, base)
+            item = client.get(self.item(helper), headers=headers).json["dependency"]
+            _, receipt = api._dependency_receipt_state(helper.request_id)
+            with maintenance.transaction(base):
+                intent = maintenance.request_cleanup(base, evidence, receipt, item["version"])
+                path = maintenance._directory(base, helper.request_id, helper.operation_id) / "intent.json"
+                before = path.read_bytes()
+                with os.fdopen(api.open_receipt(path), "rb") as previous:
+                    following = maintenance.advance(base, intent, "attempted")
+                    self.assertEqual(previous.read(), before)
+                self.assertEqual(maintenance.read(base, helper.request_id, helper.operation_id), following)
+                self.assertEqual(following["status"], "attempted")
