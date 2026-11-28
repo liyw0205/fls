@@ -46,12 +46,18 @@ def _read_marker():
     if len(raw) > 4096:
         raise ValueError("instance identity exceeds limit")
     row = json.loads(raw, object_pairs_hook=_unique)
-    if (not isinstance(row, dict) or set(row) != {"version", "instance_id", "base", "lock"}
-            or type(row["version"]) is not int or row["version"] != 1
+    if (not isinstance(row, dict) or type(row.get("version")) is not int or row["version"] not in (1, 2)
+            or set(row) != ({"version", "instance_id", "base", "lock"} if row["version"] == 1 else
+                            {"version", "instance_id", "base", "lock", "boot_id", "started_at"})
             or not isinstance(row["instance_id"], str) or ID.fullmatch(row["instance_id"]) is None
             or not backup_commit._valid_identity(row["base"], directory=True)
             or not backup_commit._valid_identity(row["lock"]) or row["lock"]["kind"] != stat.S_IFREG):
         raise ValueError("invalid instance identity")
+    if row["version"] == 2:
+        if (not isinstance(row["boot_id"], str) or ID.fullmatch(row["boot_id"]) is None
+                or not isinstance(row["started_at"], str) or len(row["started_at"]) > 64
+                or datetime.fromisoformat(row["started_at"]).tzinfo is None):
+            raise ValueError("invalid startup generation")
     return row, identity
 
 
@@ -106,11 +112,12 @@ def register_instance(descriptor):
         row, marker_identity = _read_marker()
         if row is None or row["base"] != base or row["lock"] != lock:
             row = {"version": 1, "instance_id": uuid.uuid4().hex, "base": base, "lock": lock}
-            _write_marker(row, marker_identity)
+        row = dict(row, version=2, boot_id=uuid.uuid4().hex, started_at=datetime.now(timezone.utc).isoformat())
+        _write_marker(row, marker_identity)
         _check_lock(descriptor, lock)
         _active = {
             "pid": os.getpid(), "descriptor": descriptor, "marker": row,
-            "boot_id": uuid.uuid4().hex, "started_at": datetime.now(timezone.utc).isoformat(),
+            "boot_id": row["boot_id"], "started_at": row["started_at"],
         }
         _failed_pid = None
         return current_instance()

@@ -148,6 +148,7 @@ def source_snapshot():
 
 def maintenance_info(runtime):
     from .instance_identity import current_instance
+    from .panel_control import available
 
     return {
         "ok": True,
@@ -158,6 +159,6 @@ def maintenance_info(runtime):
         "capabilities": {
             "source_info": True, "source_history": True,
             "source_refresh": True, "source_update": True,
-            "panel_control": False, "virtual_time": False,
+            "panel_control": available(), "virtual_time": False,
         },
     }

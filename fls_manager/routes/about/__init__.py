@@ -8,3 +8,4 @@ from . import jobs
 from . import panel_control
 from . import time_sync
 from . import native_api
+from . import native_control

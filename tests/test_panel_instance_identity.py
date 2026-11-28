@@ -11,6 +11,59 @@ from test_auth_backup import isolated_fls_env, load_app
 
 
 class PanelInstanceIdentityTests(unittest.TestCase):
+    def test_v1_marker_upgrades_once_and_keeps_installation_identity(self):
+        with isolated_fls_env() as root:
+            from fls_manager import instance_identity, instance_lock
+            descriptor = instance_lock.acquire_instance_lock()
+            try:
+                initial = instance_identity.register_instance(descriptor)
+            finally:
+                instance_lock.release_instance_lock(descriptor)
+            marker = root / ".fls-instance.json"
+            row = json.loads(marker.read_bytes())
+            row["version"] = 1
+            del row["boot_id"], row["started_at"]
+            marker.write_text(json.dumps(row), encoding="ascii")
+            descriptor = instance_lock.acquire_instance_lock()
+            try:
+                upgraded = instance_identity.register_instance(descriptor)
+                self.assertEqual(upgraded["instance_id"], initial["instance_id"])
+                self.assertNotEqual(upgraded["boot_id"], initial["boot_id"])
+                stored = marker.read_bytes()
+                persisted = json.loads(stored)
+                self.assertEqual(persisted["version"], 2)
+                self.assertEqual(persisted["boot_id"], upgraded["boot_id"])
+                self.assertEqual(persisted["started_at"], upgraded["started_at"])
+                self.assertEqual(instance_identity.register_instance(descriptor), upgraded)
+                self.assertEqual(marker.read_bytes(), stored)
+            finally:
+                instance_lock.release_instance_lock(descriptor)
+
+    def test_v2_corrupt_boot_or_timestamp_is_not_repaired_by_get_or_registration(self):
+        for key, value in (("boot_id", "invalid"), ("boot_id", None), ("started_at", "invalid"),
+                           ("started_at", "2026-11-29T01:00:00"), ("started_at", "x" * 65)):
+            with self.subTest(key=key, value=value), isolated_fls_env() as root:
+                from fls_manager import instance_identity, instance_lock
+                descriptor = instance_lock.acquire_instance_lock()
+                try:
+                    instance_identity.register_instance(descriptor)
+                    marker = root / ".fls-instance.json"
+                    row = json.loads(marker.read_bytes())
+                    row[key] = value
+                    marker.write_text(json.dumps(row), encoding="ascii")
+                    saved = marker.read_bytes()
+                    self.assertEqual(instance_identity.current_instance()["status"], "unavailable")
+                    self.assertEqual(marker.read_bytes(), saved)
+                finally:
+                    instance_lock.release_instance_lock(descriptor)
+                descriptor = instance_lock.acquire_instance_lock()
+                try:
+                    with self.assertRaises(ValueError):
+                        instance_identity.register_instance(descriptor)
+                    self.assertEqual(marker.read_bytes(), saved)
+                finally:
+                    instance_lock.release_instance_lock(descriptor)
+
     def test_actual_entrypoint_registers_before_serving_and_releases_after_failure(self):
         with isolated_fls_env(token="unit-token"):
             import runpy

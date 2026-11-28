@@ -1,5 +1,6 @@
 import os
 import threading
+import uuid
 
 from flask import request, redirect, url_for
 
@@ -10,6 +11,30 @@ from ...ui.layout import layout
 from ...ui.components import page_header_card
 from ...utils import h
 from ...paths import BASE_DIR
+from ... import instance_identity, panel_control
+
+
+def _managed_control(action):
+    identity = instance_identity.current_instance()
+    if identity["status"] == "unmanaged":
+        return None
+    title = "重启面板" if action == "restart" else "停止面板"
+    try:
+        operation, _ = panel_control.submit_request({
+            "request_id": uuid.uuid4().hex, "action": action, "confirm": True,
+            "expected_instance_id": identity["instance_id"], "expected_boot_id": identity["boot_id"],
+        })
+    except panel_control.ControlError as exc:
+        body = page_header_card(title, help_html=h(str(exc)),
+                                actions_html='<a class="btn btn-gray" href="/">返回仪表盘</a>')
+        return layout(title, "about", body), exc.status
+    body = page_header_card(
+        title,
+        help_html=("控制请求已保存，断开连接不代表已完成。<br>请求标识：<code>"
+                   + h(operation["request_id"]) + "</code>"),
+        actions_html='<a class="btn btn-gray" href="/">返回仪表盘</a>',
+    )
+    return layout(title, "about", body), 202
 
 
 def _control_start_failure(title, action, exc):
@@ -33,6 +58,10 @@ def _control_start_failure(title, action, exc):
 def about_restart_panel():
     if request.method == "GET":
         return redirect(url_for("dashboard.dashboard"))
+
+    managed = _managed_control("restart")
+    if managed is not None:
+        return managed
 
     script = fls_control_script()
 
@@ -86,6 +115,10 @@ setTimeout(function(){
 def about_stop_panel():
     if request.method == "GET":
         return redirect(url_for("dashboard.dashboard"))
+
+    managed = _managed_control("stop")
+    if managed is not None:
+        return managed
 
     script = fls_control_script()
 
