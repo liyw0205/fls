@@ -19,6 +19,7 @@ Clients may send `X-FLS-Installation` on business API requests. After authentica
 ## Action Checkpoints
 
 - `GET /api/task/requests/<request_id>`
+- `GET /api/task/config-requests/<request_id>` (task configuration saves)
 - `GET /api/collection/requests/save/<request_id>`
 - `GET /api/collection/requests/delete/<request_id>`
 
@@ -29,3 +30,19 @@ IDs are exactly 32 lowercase hex characters. Query arguments are rejected. Respo
 Missing records return 404 without `saved`. Invalid IDs/query arguments return 400. Malformed, oversized, duplicated-field or linked records return 503 without `saved`. Data restore exclusion retains the shared 503 busy response with `Retry-After: 1`. Reads are bounded to 1 MiB, reject symlink parents and hardlinked/reparse receipt files, and do not write receipts. An opened previous atomic checkpoint may remain observable while a writer publishes its next checkpoint.
 
 The APP must durably store only canonical panel URL, installation ID, kind, request ID and timestamp before sending a mutation. Storage failure must prevent dispatch. After restart, query with the recorded installation header and original request ID. A missing or corrupt receipt never authorizes automatic retry. No API guarantees exactly-once execution after arbitrary filesystem damage; unresolved outcomes remain unknown for explicit user review.
+
+## Task Configuration Checkpoints
+
+Since develop `20261129.8`, the request-only configuration endpoint returns the
+same receipt envelope with kind `task_config`, exactly one task ID/status result,
+and a boolean `cleanup_required`. It reads the existing signed checkpoint under
+`.task_config_requests`, even after task deletion or later configuration edits.
+It does not return the configuration path, content, fingerprint or signature.
+The prepared checkpoint stays unknown/saved=null; saved and not_saved checkpoints
+are recorded with saved=true/false and succeeded/failed respectively. A cleanup
+flag describes the historical receipt and does not authorize cleanup during GET.
+
+Configuration receipts use their existing stricter 8192-byte limit and HMAC
+verification, with duplicate-field, file identity, hardlink and reparse checks.
+The original task-bound GET and POST contracts remain available. Missing and
+corrupt evidence are preserved and never reconstructed from current files.

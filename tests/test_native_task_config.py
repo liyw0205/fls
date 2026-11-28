@@ -198,6 +198,133 @@ class NativeTaskConfigTests(unittest.TestCase):
             self.assertEqual(observed, ["prepared", "saved"])
             helper.assert_restore_available()
 
+    def test_generic_receipt_reads_original_signed_outcome_after_task_deletion_without_config_access(self):
+        with isolated_app() as (app, base):
+            from fls_manager.models import save_tasks
+            from fls_manager.routes.tasks import native_config_file as native
+
+            target = self.prepare(base)
+            client = app.test_client()
+            body = self.data(self.snapshot(client))
+            url = "/api/task/config-requests/" + body["request_id"]
+            self.assertEqual(client.get(url).status_code, 401)
+            self.assertEqual(client.get(url, headers=self.headers).status_code, 404)
+            self.assertFalse(native.REQUESTS_DIR.exists())
+            self.assertEqual(client.post(self.path, json=body, headers=self.headers).status_code, 200)
+            save_tasks([])
+            target.write_bytes(b"subsequent edit\n")
+            receipt = native.REQUESTS_DIR / (body["request_id"] + ".json")
+            original = receipt.read_bytes(), receipt.stat().st_mtime_ns
+            with patch.object(native, "_snapshot", side_effect=AssertionError("current inference")), \
+                 patch("fls_manager.routes.tasks.config_file._save_config_atomic", side_effect=AssertionError("replay")):
+                for _ in range(2):
+                    response = client.get(url, headers=self.headers)
+                    self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertEqual(response.json, {"ok": True, "receipt": {
+                        "kind": "task_config", "request_id": body["request_id"], "state": "recorded",
+                        "saved": True, "cleanup_required": False,
+                        "results": [{"target_id": "config", "status": "succeeded"}],
+                    }})
+                    for private in ("app.yml", "secret", "fingerprint", "signature"):
+                        self.assertNotIn(private, response.get_data(as_text=True))
+            self.assertEqual((receipt.read_bytes(), receipt.stat().st_mtime_ns), original)
+            self.assertEqual(target.read_bytes(), b"subsequent edit\n")
+
+    def test_generic_receipt_unknown_not_saved_cleanup_and_busy_preserve_evidence(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.tasks import native_config_file as native
+
+            self.prepare(base)
+            client = app.test_client()
+            body = self.data(self.snapshot(client))
+            client.post(self.path, json=body, headers=self.headers)
+            url = "/api/task/config-requests/" + body["request_id"]
+            with app.app_context():
+                row = native._read_receipt(body["request_id"])
+            for state, saved, status in (("prepared", None, "unknown"), ("not_saved", False, "failed"), ("saved", True, "succeeded")):
+                with self.subTest(state=state), app.app_context():
+                    native._write_receipt({**row, "state": state, "cleanup_required": True})
+                    receipt = native.REQUESTS_DIR / (body["request_id"] + ".json")
+                    original = receipt.read_bytes()
+                    response = client.get(url, headers=self.headers)
+                    self.assertEqual(response.json["receipt"]["saved"], saved)
+                    self.assertEqual(response.json["receipt"]["state"], "unknown" if saved is None else "recorded")
+                    self.assertEqual(response.json["receipt"]["results"][0]["status"], status)
+                    self.assertTrue(response.json["receipt"]["cleanup_required"])
+                    self.assertEqual(receipt.read_bytes(), original)
+            for suffix in ("?content=private", "/bad"):
+                self.assertIn(client.get(url + suffix, headers=self.headers).status_code, (400, 404))
+            helper = directory_tests.ScriptDirectoryAccessTests()
+            with helper.blocked("native", base):
+                response = client.get(url, headers=self.headers)
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("saved", response.json)
+
+    def test_receipt_reader_rejects_duplicate_fields_even_with_valid_original_signature(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.tasks import native_config_file as native
+
+            self.prepare(base)
+            client = app.test_client()
+            body = self.data(self.snapshot(client))
+            client.post(self.path, json=body, headers=self.headers)
+            receipt = native.REQUESTS_DIR / (body["request_id"] + ".json")
+            original = receipt.read_bytes()
+            for raw in (b'{"state":"prepared",' + original[1:], b"[1]", b" " * 8193):
+                with self.subTest(size=len(raw)):
+                    receipt.write_bytes(raw)
+                    for url in (self.path + "/requests/" + body["request_id"], "/api/task/config-requests/" + body["request_id"]):
+                        response = client.get(url, headers=self.headers)
+                        self.assertEqual(response.status_code, 503)
+                        self.assertNotIn("saved", response.json)
+                    self.assertEqual(client.post(self.path, json=body, headers=self.headers).status_code, 503)
+                    self.assertEqual(receipt.read_bytes(), raw)
+
+    @unittest.skipUnless(hasattr(os, "link"), "hard links unavailable")
+    def test_receipt_reader_rejects_hard_link_without_modifying_original(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.tasks import native_config_file as native
+
+            self.prepare(base)
+            client = app.test_client()
+            body = self.data(self.snapshot(client))
+            client.post(self.path, json=body, headers=self.headers)
+            receipt = native.REQUESTS_DIR / (body["request_id"] + ".json")
+            raw = receipt.read_bytes()
+            alias = base / "receipt-copy.json"
+            os.link(receipt, alias)
+            response = client.get("/api/task/config-requests/" + body["request_id"], headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(alias.read_bytes(), raw)
+
+    def test_receipt_reader_rejects_linked_receipt_and_directory(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.tasks import native_config_file as native
+
+            self.prepare(base)
+            client = app.test_client()
+            body = self.data(self.snapshot(client))
+            client.post(self.path, json=body, headers=self.headers)
+            receipt = native.REQUESTS_DIR / (body["request_id"] + ".json")
+            raw = receipt.read_bytes()
+            external = base / "external.json"
+            receipt.rename(external)
+            try:
+                receipt.symlink_to(external)
+            except OSError as exc:
+                self.skipTest("symlinks unavailable: " + str(exc))
+            response = client.get("/api/task/config-requests/" + body["request_id"], headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+            receipt.unlink()
+            external.rename(receipt)
+            moved = base / "original-receipts"
+            native.REQUESTS_DIR.rename(moved)
+            native.REQUESTS_DIR.symlink_to(moved, target_is_directory=True)
+            response = client.get("/api/task/config-requests/" + body["request_id"], headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual((moved / receipt.name).read_bytes(), raw)
+
     def test_real_worker_crash_before_and_after_publication_stays_unknown_without_replay(self):
         for stage in ("before", "after"):
             with self.subTest(stage=stage), isolated_app() as (app, base):

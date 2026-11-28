@@ -5,16 +5,19 @@ import hmac
 import json
 import os
 import re
+import stat
 import uuid
 
 from flask import current_app, jsonify, request
 
 from . import bp, config_file
 from .helpers import task_config_safe_path
+from ... import backup_commit
 from ...data_access import PanelStorageBusy
 from ...directory_jobs import directory_job_operation
 from ...models import TASKS_MUTATION_LOCK, get_task
 from ...paths import BASE_DIR
+from ...receipt_io import open_receipt
 from ...script_rename import pending_script_rename
 from ...storage import storage_transaction
 from ...task_file_coordination import TASK_FILES_LOCK
@@ -60,23 +63,43 @@ def _receipt_path(request_id):
 
 
 def _read_receipt(request_id):
-    path = _receipt_path(request_id)
-    if path.is_symlink():
-        raise ConfigReceiptError("配置提交回执无效")
     try:
-        with path.open("rb") as stream:
+        parent = backup_commit._identity(REQUESTS_DIR)
+        if parent is None:
+            return None
+        if parent["kind"] != stat.S_IFDIR:
+            raise ValueError("invalid receipt directory")
+        path = _receipt_path(request_id)
+        identity = backup_commit._identity(path)
+        if identity is None:
+            return None
+        with os.fdopen(open_receipt(path), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8192
+                    or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"])):
+                raise ValueError("invalid receipt file")
             raw = stream.read(8193)
-    except FileNotFoundError:
-        return None
-    try:
+        backup_commit._expect(REQUESTS_DIR, parent)
         if len(raw) > 8192:
             raise ValueError
-        row = json.loads(raw)
+
+        def unique_fields(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate receipt field")
+                result[key] = value
+            return result
+
+        row = json.loads(raw, object_pairs_hook=unique_fields)
+        if not isinstance(row, dict):
+            raise ValueError
         signature = row.pop("signature")
         if (
             set(row) != {"request_id", "task_id", "path", "fingerprint", "state", "created_at", "cleanup_required"}
             or row["request_id"] != request_id
             or not all(isinstance(row[key], str) for key in row if key != "cleanup_required")
+            or not row["task_id"] or "\x00" in row["task_id"]
             or type(row["cleanup_required"]) is not bool
             or row["state"] not in ("prepared", "saved", "not_saved")
             or not REVISION_RE.fullmatch(row["fingerprint"])
@@ -84,7 +107,7 @@ def _read_receipt(request_id):
             or not hmac.compare_digest(signature, _fingerprint(row))
         ):
             raise ValueError
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise ConfigReceiptError("配置提交回执无效，不能重新提交原请求") from exc
     return row
 
@@ -271,6 +294,30 @@ def api_task_config_request(task_id, request_id):
             if row and row["task_id"] != task_id:
                 return _error("提交不属于当前任务", 409, "request_mismatch")
             return _response(_result(task_id, request_id, row))
+    except PanelStorageBusy:
+        raise
+    except (OSError, ConfigReceiptError):
+        return _error("提交回执无法核对，不能重新发送原请求", 503, "request_unavailable")
+
+
+@bp.get("/api/task/config-requests/<request_id>")
+@directory_job_operation
+def api_task_config_action_receipt(request_id):
+    if not ID_RE.fullmatch(request_id) or request.args:
+        return _error("提交 ID 或查询参数无效")
+    try:
+        with TASKS_MUTATION_LOCK, TASK_FILES_LOCK:
+            row = _read_receipt(request_id)
+        if row is None:
+            return _error("未找到原提交回执", 404, "action_receipt_missing")
+        saved = True if row["state"] == "saved" else False if row["state"] == "not_saved" else None
+        return _response({"ok": True, "receipt": {
+            "request_id": request_id, "kind": "task_config",
+            "state": "unknown" if saved is None else "recorded", "saved": saved,
+            "cleanup_required": row["cleanup_required"],
+            "results": [{"target_id": row["task_id"], "status": "unknown" if saved is None else
+                         "succeeded" if saved else "failed"}],
+        }})
     except PanelStorageBusy:
         raise
     except (OSError, ConfigReceiptError):
