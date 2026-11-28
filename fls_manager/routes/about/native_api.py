@@ -5,6 +5,7 @@ from flask import current_app, jsonify, request
 from . import bp
 from ...service_info import maintenance_info
 from ... import source_jobs
+from ...installation_identity import current_installation
 
 
 def _response(body, status=200):
@@ -47,7 +48,19 @@ def _body():
 
 @bp.get("/api/about/native/info")
 def native_maintenance_info():
-    return _response(maintenance_info(current_app.config["NATIVE_MAINTENANCE_RUNTIME"]))
+    body = maintenance_info(current_app.config["NATIVE_MAINTENANCE_RUNTIME"])
+    body["installation"] = current_installation(current_app.config.get("NATIVE_INSTALLATION"))
+    body["capabilities"].update(installation_identity=True, action_receipts=True)
+    return _response(body)
+
+
+@bp.get("/api/about/native/installation")
+def native_installation_info():
+    if request.args:
+        return _response({"ok": False, "error_code": "invalid_installation"}, 400)
+    installation = current_installation(current_app.config.get("NATIVE_INSTALLATION"))
+    ready = installation["status"] == "ready"
+    return _response({"ok": ready, "installation": installation}, 200 if ready else 503)
 
 
 @bp.post("/api/about/native/source-jobs")

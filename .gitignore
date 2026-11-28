@@ -27,6 +27,9 @@ log/
 *.tmp
 *.pid
 /.backup_data_io.lock
+/.fls-installation.json
+/.fls-installation.lock
+/.fls-installation-*
 .DS_Store
 Thumbs.db
 .idea/

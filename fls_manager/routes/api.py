@@ -34,6 +34,35 @@ _STATUS_STATIC_CACHE = None
 _STATUS_RESPONSE_CACHE = None
 
 
+def _action_receipt(kind, request_id):
+    from ..action_receipts import ActionReceiptError, get_receipt
+    try:
+        if request.args:
+            raise ActionReceiptError("invalid_action_request", 400)
+        body, status = {"ok": True, "receipt": get_receipt(kind, request_id)}, 200
+    except ActionReceiptError as exc:
+        body, status = {"ok": False, "error_code": exc.code}, exc.status
+    response = jsonify(body)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.get("/api/task/requests/<request_id>")
+def api_task_receipt(request_id):
+    return _action_receipt("task", request_id)
+
+
+@bp.get("/api/collection/requests/save/<request_id>")
+def api_collection_save_receipt(request_id):
+    return _action_receipt("collection_save", request_id)
+
+
+@bp.get("/api/collection/requests/delete/<request_id>")
+def api_collection_delete_receipt(request_id):
+    return _action_receipt("collection_delete", request_id)
+
+
 def _notify_history_limit(value):
     try:
         value = int(value)

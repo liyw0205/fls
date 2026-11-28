@@ -1,0 +1,132 @@
+"""Observe durable action checkpoints without resuming or inferring mutations."""
+
+import json
+import os
+import re
+import stat
+
+from . import backup_commit
+from .data_access import PanelStorageBusy, directory_access
+from .paths import DATA_DIR
+from .receipt_io import open_receipt
+from .task_bulk import BULK_ACTIONS
+
+_DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_save_requests",
+                "collection_delete": "collection_delete_requests"}
+_STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
+_LIMIT = 1024 * 1024
+
+
+class ActionReceiptError(ValueError):
+    def __init__(self, code, status):
+        self.code, self.status = code, status
+        super().__init__(code)
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate action receipt field")
+        result[key] = value
+    return result
+
+
+def _target(value):
+    return isinstance(value, str) and bool(value) and "\x00" not in value
+
+
+def _read(kind, request_id):
+    directory = DATA_DIR / _DIRECTORIES[kind]
+    path = directory / (request_id + ".json")
+    with directory_access():
+        data_identity = backup_commit._identity(DATA_DIR)
+        parent = backup_commit._identity(directory)
+        if parent is None:
+            raise ActionReceiptError("action_receipt_missing", 404)
+        if parent["kind"] != stat.S_IFDIR:
+            raise ValueError("invalid action receipt directory")
+        identity = backup_commit._identity(path)
+        if identity is None:
+            raise ActionReceiptError("action_receipt_missing", 404)
+        with os.fdopen(open_receipt(path), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _LIMIT
+                    or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"])):
+                raise ValueError("invalid action receipt file")
+            raw = stream.read(_LIMIT + 1)
+        backup_commit._expect(DATA_DIR, data_identity)
+        backup_commit._expect(directory, parent)
+        # Writers replace receipts atomically. An opened previous checkpoint remains valid.
+        if len(raw) > _LIMIT:
+            raise ValueError("action receipt exceeds limit")
+    row = json.loads(raw, object_pairs_hook=_unique)
+    if not isinstance(row, dict) or row.get("request_id") != request_id:
+        raise ValueError("invalid action receipt identity")
+    return row
+
+
+def _task(row):
+    ids, rows = row.get("task_ids"), row.get("results")
+    if (row.get("action") not in BULK_ACTIONS or not isinstance(ids, list) or not ids
+            or any(not _target(value) for value in ids) or len(set(ids)) != len(ids)
+            or not isinstance(rows, list) or len(rows) != len(ids)
+            or any(not isinstance(item, dict) or item.get("task_id") != target
+                   or item.get("status") not in _STATUSES for target, item in zip(ids, rows))):
+        raise ValueError("invalid task checkpoint")
+    payload = row.get("payload")
+    if "payload" in row and (
+        not isinstance(payload, dict) or type(row.get("http_status")) is not int
+        or not 200 <= row["http_status"] <= 599 or payload.get("request_id") != row["request_id"]
+        or payload.get("action") != row["action"] or payload.get("results") != rows
+        or ("saved" in payload and payload["saved"] is not None and type(payload["saved"]) is not bool)
+        or ("reload_required" in payload and type(payload["reload_required"]) is not bool)
+    ):
+        raise ValueError("invalid final task checkpoint")
+    complete = payload is not None and all(item["status"] != "unknown" for item in rows)
+    return {"action": row["action"], "state": "recorded" if complete else "unknown",
+            "saved": payload.get("saved") if payload is not None else None,
+            "reload_required": payload.get("reload_required", False) if payload is not None else False,
+            "results": [{"target_id": item["task_id"], "status": item["status"]} for item in rows]}
+
+
+def _collection(kind, row):
+    if kind == "collection_save":
+        desired = row.get("desired")
+        if (not isinstance(desired, dict) or not _target(desired.get("id"))
+                or row.get("state") not in ("prepared", "failed", "completed")
+                or not isinstance(row.get("input"), dict) or "before" not in row
+                or row["before"] is not None and not isinstance(row["before"], dict)):
+            raise ValueError("invalid collection save checkpoint")
+        target = desired["id"]
+        complete = row["state"] in ("failed", "completed")
+        saved = True if row["state"] == "completed" else False if row["state"] == "failed" else None
+    else:
+        collection, members = row.get("collection"), row.get("members")
+        if (not isinstance(collection, dict) or not _target(collection.get("id"))
+                or not isinstance(members, list) or any(not _target(value) for value in members)
+                or len(set(members)) != len(members)
+                or any(key in row and type(row[key]) is not bool for key in ("completed", "members_cleared"))
+                or row.get("completed") is True and row.get("members_cleared") is not True):
+            raise ValueError("invalid collection delete checkpoint")
+        target = collection["id"]
+        complete = row.get("completed") is True
+        saved = True if complete else None
+    return {"state": "recorded" if complete else "unknown", "saved": saved,
+            "results": [{"target_id": target, "status": "succeeded" if saved is True else
+                         "failed" if saved is False else "unknown"}]}
+
+
+def get_receipt(kind, request_id):
+    if kind not in _DIRECTORIES or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise ActionReceiptError("invalid_action_request", 400)
+    try:
+        row = _read(kind, request_id)
+        body = _task(row) if kind == "task" else _collection(kind, row)
+        return {"request_id": request_id, "kind": kind, **body}
+    except ActionReceiptError:
+        raise
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
+        raise ActionReceiptError("action_receipt_unavailable", 503) from None

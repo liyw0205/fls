@@ -120,6 +120,8 @@ def create_app():
     app = Flask(__name__)
     from .service_info import capture_runtime_info
     app.config["NATIVE_MAINTENANCE_RUNTIME"] = capture_runtime_info()
+    from .installation_identity import initialize_installation, installation_before_request
+    app.config["NATIVE_INSTALLATION"] = initialize_installation()
 
     app.secret_key = get_persistent_secret_key()
     app.config["RESTORE_STARTUP_REQUEST_IDS"] = frozenset(backup_commit.pending(BASE_DIR))
@@ -150,6 +152,7 @@ def create_app():
 
     app.before_request(csrf_before_request)
     app.before_request(auth_before_request)
+    app.before_request(installation_before_request)
 
     @app.after_request
     def frontend_open_after_request(response):
