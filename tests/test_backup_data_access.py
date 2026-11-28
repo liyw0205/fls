@@ -215,6 +215,129 @@ class BackupDataAccessTests(unittest.TestCase):
                 self.assertEqual(result, ["busy"])
             self.assertTrue(storage.read_json(paths.CONFIG_FILE, {})["owner"])
 
+    def test_native_restore_waits_for_a_short_reader_before_committing_once(self):
+        with isolated_app() as (app, base):
+            from fls_manager.data_access import directory_access, PanelStorageBusy
+            from fls_manager.routes.backup import native_api, restore
+
+            case = native_tests.NativeBackupApiTests()
+            client = case.client(app)
+            preflight_id, request_id = "1" * 32, "2" * 32
+            prepared = case.submit_preflight(client, preflight_id)
+            self.assertEqual(prepared.status_code, 200, prepared.json)
+            pending, attempts = [], []
+            contention = threading.Event()
+
+            @contextlib.contextmanager
+            def observed_access(*args, **kwargs):
+                try:
+                    with directory_access(*args, **kwargs):
+                        yield
+                except PanelStorageBusy:
+                    attempts.append(kwargs)
+                    contention.set()
+                    raise
+
+            with patch.object(threading.Thread, "start", autospec=True,
+                              side_effect=lambda thread: pending.append(thread)):
+                accepted = case.submit_restore(client, request_id, preflight_id,
+                                               prepared.json["preflight"]["archive_sha256"])
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            self.assertEqual(len(pending), 1)
+            worker = pending[0]
+            body = "with directory_access():\n print('ready',flush=True)\n sys.stdin.readline()\n"
+            with patch.object(native_api, "directory_access", observed_access), patch.object(
+                restore, "_commit_restore_directories", wraps=restore._commit_restore_directories,
+            ) as commit:
+                with self.paused_process(body) as (reader, _, _):
+                    worker.start()
+                    self.assertTrue(contention.wait(5), "worker never reached shared reader")
+                    self.assertEqual(commit.call_count, 0)
+                    from fls_manager import models, storage, native_sessions
+                    for lock in (native_api.RESTORE_LOCK, models.COLLECTION_MUTATION_LOCK,
+                                 models.TASKS_MUTATION_LOCK, storage._STORAGE_LOCK,
+                                 native_sessions.NATIVE_SESSION_LOCK):
+                        self.assertTrue(lock.acquire(blocking=False), "waiting worker holds a data lock")
+                        lock.release()
+                    reader.communicate("\n", timeout=10)
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                row = native_api._read_native_restore(request_id)
+                self.assertEqual(row["state"], "restored", row.get("error"))
+                self.assertEqual(commit.call_count, 1)
+                self.assertTrue(attempts)
+                receipt = native_api._native_restore_path(request_id).read_bytes()
+                replay = case.submit_restore(client, request_id, preflight_id,
+                                             prepared.json["preflight"]["archive_sha256"])
+                self.assertEqual(replay.status_code, 200, replay.json)
+                self.assertTrue(replay.json["replayed"])
+                self.assertEqual(commit.call_count, 1)
+                self.assertEqual(receipt, native_api._native_restore_path(request_id).read_bytes())
+
+    def test_native_restore_reader_timeout_preserves_data_and_never_replays_commit(self):
+        with isolated_app() as (app, base):
+            from fls_manager import storage
+            from fls_manager.routes.backup import native_api, restore
+
+            case = native_tests.NativeBackupApiTests()
+            client = case.client(app)
+            preflight_id, request_id = "1" * 32, "2" * 32
+            prepared = case.submit_preflight(client, preflight_id)
+            self.assertEqual(prepared.status_code, 200, prepared.json)
+            config = base / "data/config.json"
+            storage.write_json(config, {"original": True})
+            original = config.read_bytes()
+            pending = []
+            with patch.object(threading.Thread, "start", autospec=True,
+                              side_effect=lambda thread: pending.append(thread)):
+                accepted = case.submit_restore(client, request_id, preflight_id,
+                                               prepared.json["preflight"]["archive_sha256"])
+            self.assertEqual(accepted.status_code, 202, accepted.json)
+            worker = pending[0]
+            body = "with directory_access():\n print('ready',flush=True)\n sys.stdin.readline()\n"
+            with patch.object(native_api, "RESTORE_COMMIT_WAIT_SECONDS", 0.05), patch.object(
+                restore, "_commit_restore_directories", wraps=restore._commit_restore_directories,
+            ) as commit:
+                with self.paused_process(body):
+                    worker.start()
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                row = native_api._read_native_restore(request_id)
+                self.assertEqual(row["state"], "failed", row)
+                self.assertTrue(row["live_state_unchanged"])
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual(commit.call_count, 0)
+                replay = case.submit_restore(client, request_id, preflight_id,
+                                             prepared.json["preflight"]["archive_sha256"])
+                self.assertEqual(replay.status_code, 200, replay.json)
+                self.assertTrue(replay.json["replayed"])
+                self.assertEqual(commit.call_count, 0)
+
+    def test_native_restore_does_not_retry_a_busy_error_after_commit_begins(self):
+        with isolated_app() as (app, base):
+            from fls_manager.data_access import PanelStorageBusy
+            from fls_manager.routes.backup import native_api, restore
+
+            case = native_tests.NativeBackupApiTests()
+            client = case.client(app)
+            preflight_id, request_id = "1" * 32, "2" * 32
+            prepared = case.submit_preflight(client, preflight_id)
+            self.assertEqual(prepared.status_code, 200, prepared.json)
+            with patch.object(threading.Thread, "start", autospec=True,
+                              side_effect=lambda thread: thread.run()), patch.object(
+                restore, "_commit_restore_directories", side_effect=PanelStorageBusy(),
+            ) as commit:
+                response = case.submit_restore(client, request_id, preflight_id,
+                                               prepared.json["preflight"]["archive_sha256"])
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json["restore"]["state"], "unknown")
+                self.assertEqual(commit.call_count, 1)
+                replay = case.submit_restore(client, request_id, preflight_id,
+                                             prepared.json["preflight"]["archive_sha256"])
+                self.assertEqual(replay.status_code, 200, replay.json)
+                self.assertTrue(replay.json["replayed"])
+                self.assertEqual(commit.call_count, 1)
+
     def test_session_auth_reports_busy_without_revoking_cookie_during_real_native_commit(self):
         with isolated_app() as (app, base):
             from fls_manager import native_sessions, storage, paths

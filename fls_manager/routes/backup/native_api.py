@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from flask import current_app, jsonify, request, send_file
@@ -25,7 +25,7 @@ from . import dependency_evidence, dependency_maintenance, directory_evidence
 from ...storage import storage_transaction, write_json
 from ...sensitive import mask_sensitive_text
 from ... import backup_commit
-from ...data_access import directory_access
+from ...data_access import directory_access, PanelStorageBusy
 from ...backup_lease import try_process_lease as _try_process_lease, release_process_lease as _release_process_lease
 from ...receipt_io import open_receipt, publish_receipt
 
@@ -64,6 +64,7 @@ RESTORE_DEPENDENCY_CLEANUP = {}
 RESTORE_DEPENDENCY_CLEANING = set()
 RESTORE_DEPENDENCY_OUTPUT_LIMIT = 32 * 1024
 RESTORE_WORKER_TIMEOUT_SECONDS = 30 * 60
+RESTORE_COMMIT_WAIT_SECONDS = 1
 RESTORE_PROCESS_LOCK_PATH = backup.BASE_DIR / ".backup_native_restore.lock"
 
 
@@ -1853,6 +1854,23 @@ def api_backup_native_create_restore():
         _release_process_lease(restore_lease_fd)
 
 
+@contextmanager
+def _native_restore_commit_access():
+    # Wait for short session/read leases before taking any model or storage lock.
+    with ExitStack() as access:
+        deadline = time.monotonic() + RESTORE_COMMIT_WAIT_SECONDS
+        while True:
+            try:
+                access.enter_context(directory_access(exclusive=True))
+                break
+            except PanelStorageBusy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.01, remaining))
+        yield
+
+
 def _run_native_restore(app, request_id, process_lease_fd=None):
     from . import restore as legacy_restore
     from ... import models
@@ -1896,7 +1914,7 @@ def _run_native_restore(app, request_id, process_lease_fd=None):
             for source, target, keep_backups in restore_sources:
                 staged.append(legacy_restore._stage_restore_directory(source, target, keep_backups))
 
-            with directory_access(exclusive=True), RESTORE_LOCK, models.COLLECTION_MUTATION_LOCK, models.TASKS_MUTATION_LOCK, storage_transaction(), NATIVE_SESSION_LOCK:
+            with _native_restore_commit_access(), RESTORE_LOCK, models.COLLECTION_MUTATION_LOCK, models.TASKS_MUTATION_LOCK, storage_transaction(), NATIVE_SESSION_LOCK:
                 _restore_record_update(request_id, state="committing", live_state_unchanged=False)
                 commit_attempted = True
                 legacy_restore._commit_restore_directories(staged, preserve_runtime_identity=True, request_id=request_id)
