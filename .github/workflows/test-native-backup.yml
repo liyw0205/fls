@@ -51,6 +51,7 @@ jobs:
           python -m pytest -q tests/test_fixture_paths.py tests/test_native_storage_busy.py
           tests/test_native_setup.py
           tests/test_native_service_info.py
+          tests/test_panel_instance_identity.py
           tests/test_safe_source_update.py
           tests/test_native_source_jobs.py
           tests/test_native_env_api.py tests/test_native_config_api.py
@@ -138,6 +139,14 @@ jobs:
         run: >-
           python -m pytest -q tests/test_backup_instance_lock.py
           tests/test_fls_startup.py -k 'BackupInstanceLock or ManagerInstanceLock'
+      - name: Verify managed startup identity and readonly maintenance metadata
+        env:
+          PYTHONPATH: .
+          PYTHONUTF8: '1'
+        run: >-
+          python -m pytest -q tests/test_panel_instance_identity.py
+          tests/test_native_service_info.py
+          -W error::pytest.PytestUnhandledThreadExceptionWarning
   log_cleanup:
     name: ${{ matrix.os }} native log cleanup
     runs-on: ${{ matrix.os }}

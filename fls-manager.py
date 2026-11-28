@@ -66,6 +66,13 @@ def main():
         return 0
 
     try:
+        from fls_manager.instance_identity import register_instance
+
+        try:
+            register_instance(instance_lock)
+        except Exception:
+            print("[FLS] 启动身份无法核对，原生面板控制不可用")
+
         _bootstrap_deps()
 
         from fls_manager.app import create_app, initialize_startup_runtime

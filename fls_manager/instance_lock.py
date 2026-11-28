@@ -5,6 +5,8 @@ import stat
 from .paths import DATA_DIR
 from .data_access import directory_access
 
+_OWNED_LOCKS = {}
+
 
 def _open_instance_lock(path, flags):
     if os.name != "nt":
@@ -44,7 +46,16 @@ def _open_instance_lock(path, flags):
 
 def acquire_instance_lock():
     with directory_access(DATA_DIR.parent):
-        return _acquire_instance_lock()
+        descriptor = _acquire_instance_lock()
+        if descriptor is not None:
+            info = os.fstat(descriptor)
+            _OWNED_LOCKS[descriptor] = (os.getpid(), info.st_dev, info.st_ino)
+        return descriptor
+
+
+def owns_instance_lock(descriptor):
+    info = os.fstat(descriptor)
+    return _OWNED_LOCKS.get(descriptor) == (os.getpid(), info.st_dev, info.st_ino)
 
 
 def _acquire_instance_lock():
@@ -115,6 +126,10 @@ def _acquire_lock_file(path, *, create):
 
 
 def release_instance_lock(descriptor):
+    from .instance_identity import forget_instance
+
+    forget_instance(descriptor)
+    _OWNED_LOCKS.pop(descriptor, None)
     try:
         if os.name == "nt":
             import msvcrt

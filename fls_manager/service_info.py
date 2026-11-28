@@ -147,10 +147,13 @@ def source_snapshot():
 
 
 def maintenance_info(runtime):
+    from .instance_identity import current_instance
+
     return {
         "ok": True,
         "api_version": 1,
         "runtime": dict(runtime),
+        "instance": current_instance(),
         "source": source_snapshot(),
         "capabilities": {
             "source_info": True, "source_history": True,
