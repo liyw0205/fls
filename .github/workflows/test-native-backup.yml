@@ -50,6 +50,7 @@ jobs:
         run: >-
           python -m pytest -q tests/test_fixture_paths.py tests/test_native_storage_busy.py
           tests/test_config_transactions.py tests/test_panel_time.py
+          tests/test_native_panel_time.py tests/test_network_time_process.py
           tests/test_schema_migration.py tests/test_command_scheduler.py
           tests/test_native_setup.py
           tests/test_native_service_info.py

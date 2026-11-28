@@ -111,7 +111,7 @@ class CommandSchedulerTest(unittest.TestCase):
                 "echo start",
                 f"/test/python {py_script} one",
                 "cd work",
-                f"/test/node {js_script} 'two words'",
+                f'/test/node {js_script} "two words"' if os.name == "nt" else f"/test/node {js_script} 'two words'",
                 "echo done",
             ]
         )

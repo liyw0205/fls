@@ -87,7 +87,9 @@ class ConfigApplyRecoveryTests(unittest.TestCase):
 
     def test_failed_save_keeps_config_session_and_draft_without_any_apply_side_effect(self):
         for ajax in (False, True):
-            with self.subTest(ajax=ajax), isolated_app() as (app, base_dir):
+            with self.subTest(ajax=ajax), isolated_app() as (app, base_dir), patch(
+                "fls_manager.app.dispatch_frontend_open_event",
+            ):
                 target = self.seed(base_dir)
                 before = target.read_bytes()
                 client = app.test_client()

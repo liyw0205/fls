@@ -42,6 +42,7 @@ class NativeServiceInfoTests(unittest.TestCase):
             self.assertEqual(data["source"]["commits"], [])
             self.assertTrue(data["capabilities"]["source_update"])
             self.assertFalse(data["capabilities"]["panel_control"])
+            self.assertTrue(data["capabilities"]["virtual_time"])
 
     def test_real_repository_is_bounded_readonly_and_never_contacts_remote(self):
         with isolated_fls_env(token="unit-token") as root:
