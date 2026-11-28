@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import os
 import secrets
 import time
@@ -7,7 +8,9 @@ from flask import Blueprint, request, redirect, url_for, current_app, jsonify, s
 
 from ..ui.layout import layout
 from ..utils import h, now_str
-from ..config import fls_get_admin_token, save_config
+from ..config import fls_get_admin_token, initial_setup_required, initialize_admin_token
+from ..csrf import csrf_token
+from ..data_access import PanelStorageBusy
 from ..auth import (
     auth_set_session,
     auth_clear_session,
@@ -585,14 +588,9 @@ def setup():
         token = request.form.get("token", "").strip()
         confirm = request.form.get("confirm_token", "").strip()
 
-        if not token:
-            msg = "Token 不能为空"
-        elif len(token) < 6:
-            msg = "Token 建议至少 6 位"
-        elif token != confirm:
-            msg = "两次输入不一致"
-        else:
-            save_config({"admin_token": token})
+        msg = _setup_token_error(token, confirm)
+        if not msg:
+            initialize_admin_token(token)
             return redirect(url_for("auth.login"))
 
     body = f"""
@@ -618,3 +616,58 @@ def setup():
 </div>
 """
     return layout("首次设置 Token", "config", body)
+
+
+def _setup_token_error(token, confirm):
+    if not isinstance(token, str) or not isinstance(confirm, str):
+        return "Token 必须是文本"
+    if not 6 <= len(token) <= 4096 or len(confirm) > 4096:
+        return "Token 长度应为 6 到 4096 位"
+    if token != confirm:
+        return "两次输入不一致"
+    return ""
+
+
+@bp.after_request
+def setup_no_store(response):
+    if request.endpoint in ("auth.setup", "auth.api_native_setup"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/api/auth/setup", methods=["GET", "POST"])
+def api_native_setup():
+    try:
+        if request.method == "GET":
+            available = initial_setup_required()
+            return jsonify({
+                "ok": True, "configured": not available, "setup_available": available,
+                **({"csrf_token": csrf_token()} if available else {}),
+            })
+
+        if not request.is_json:
+            return jsonify(ok=False, msg="请提交 JSON 初始化配置"), 400
+        raw = request.stream.read(65537)
+        if len(raw) > 65536:
+            return jsonify(ok=False, msg="初始化请求过大"), 413
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeError):
+            return jsonify(ok=False, msg="初始化 JSON 无效"), 400
+        if not isinstance(data, dict) or set(data) != {"token", "confirm_token"}:
+            return jsonify(ok=False, msg="初始化参数无效"), 400
+        token, confirm = data["token"], data["confirm_token"]
+        if isinstance(token, str):
+            token = token.strip()
+        if isinstance(confirm, str):
+            confirm = confirm.strip()
+        message = _setup_token_error(token, confirm)
+        if message:
+            return jsonify(ok=False, msg=message), 400
+        if not initialize_admin_token(token):
+            return jsonify(ok=False, configured=True, setup_available=False, msg="面板已完成初始化，请登录"), 409
+        return jsonify(ok=True, configured=True, setup_available=False)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError):
+        return jsonify(ok=False, msg="初始化配置读写失败，请先核对面板状态"), 500

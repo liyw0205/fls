@@ -120,6 +120,7 @@ def auth_before_request():
         "auth.login",
         "auth.logout",
         "auth.setup",
+        "auth.api_native_setup",
         "auth.verify",
         "auth.resend_code",
         "auth.api_native_session",

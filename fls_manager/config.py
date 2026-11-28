@@ -1,7 +1,9 @@
 import os
 import shutil
 from datetime import datetime, timezone, timedelta
-from .paths import CONFIG_FILE
+from .paths import BASE_DIR, CONFIG_FILE
+from .backup_lease import release_process_lease, try_process_lease
+from .data_access import directory_access, PanelStorageBusy
 from .storage import read_json, write_json, storage_transaction
 from .constants import DEFAULT_HOST, DEFAULT_PORT, LOG_CLEANUP_INTERVAL_MINUTES, LOG_MAX_SIZE_MB, LOG_KEEP_PER_TASK
 
@@ -203,6 +205,31 @@ def fls_get_admin_token():
     if env_token:
         return env_token
     return str(load_config().get("admin_token", "") or "").strip()
+
+
+def initial_setup_required():
+    if os.environ.get("FLS_TOKEN", "").strip():
+        return False
+    cfg = read_json(CONFIG_FILE, {}, strict=True)
+    if not isinstance(cfg, dict):
+        raise RuntimeError("面板配置格式无效，未执行初始化")
+    return not str(cfg.get("admin_token", "") or "").strip()
+
+
+def initialize_admin_token(token):
+    # The storage RLock alone cannot serialize Web/native initializers in workers.
+    with directory_access(write=True):
+        lease = try_process_lease(BASE_DIR / ".native_setup.lock")
+        if lease is None:
+            raise PanelStorageBusy()
+        try:
+            with storage_transaction():
+                if not initial_setup_required():
+                    return False
+                save_config({"admin_token": token})
+                return True
+        finally:
+            release_process_lease(lease)
 
 def task_type_enabled(suffix):
     suffix = str(suffix or "").lower().lstrip(".")
