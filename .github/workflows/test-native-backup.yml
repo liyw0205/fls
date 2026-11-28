@@ -52,6 +52,7 @@ jobs:
           tests/test_native_setup.py
           tests/test_native_service_info.py
           tests/test_safe_source_update.py
+          tests/test_native_source_jobs.py
           tests/test_native_env_api.py tests/test_native_config_api.py
           tests/test_native_proxy_api.py tests/test_native_notify_api.py
           tests/test_global_env_recovery.py tests/test_proxy_action_recovery.py

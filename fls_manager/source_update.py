@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from .backup_lease import release_process_lease, try_process_lease
@@ -212,21 +213,27 @@ class SourceOperation:
         )
 
 
-def refresh_source(*, progress=None):
+def refresh_source(*, progress=None, operation=None, expected_head=None):
+    if expected_head is not None and (not isinstance(expected_head, str) or not HASH_RE.fullmatch(expected_head)):
+        raise SourceUpdateError("invalid_source_target")
     progress = progress or (lambda stage: None)
-    with SourceOperation(BASE_DIR) as operation:
+    with (SourceOperation(BASE_DIR) if operation is None else nullcontext(operation)) as operation:
         operation.verify_repository()
+        if expected_head is not None and operation.head() != expected_head:
+            raise SourceUpdateError("source_changed")
         progress("fetching")
         operation.fetch()
+        if expected_head is not None and operation.head() != expected_head:
+            raise SourceUpdateError("source_changed")
         progress("refreshed")
 
 
-def update_source(target, *, expected_head=None, progress=None):
+def update_source(target, *, expected_head=None, progress=None, operation=None):
     if (not isinstance(target, str) or not TARGET_RE.fullmatch(target)
             or (expected_head is not None and (not isinstance(expected_head, str) or not HASH_RE.fullmatch(expected_head)))):
         raise SourceUpdateError("invalid_source_target")
     progress = progress or (lambda stage: None)
-    with SourceOperation(BASE_DIR) as operation:
+    with (SourceOperation(BASE_DIR) if operation is None else nullcontext(operation)) as operation:
         operation.verify_repository()
         progress("checking")
         before = operation.head()

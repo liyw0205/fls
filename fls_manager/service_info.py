@@ -154,7 +154,7 @@ def maintenance_info(runtime):
         "source": source_snapshot(),
         "capabilities": {
             "source_info": True, "source_history": True,
-            "source_refresh": False, "source_update": False,
+            "source_refresh": True, "source_update": True,
             "panel_control": False, "virtual_time": False,
         },
     }

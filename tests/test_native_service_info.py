@@ -40,7 +40,7 @@ class NativeServiceInfoTests(unittest.TestCase):
             self.assertEqual(data["api_version"], 1)
             self.assertEqual(data["source"]["status"], "not_repository")
             self.assertEqual(data["source"]["commits"], [])
-            self.assertFalse(data["capabilities"]["source_update"])
+            self.assertTrue(data["capabilities"]["source_update"])
             self.assertFalse(data["capabilities"]["panel_control"])
 
     def test_real_repository_is_bounded_readonly_and_never_contacts_remote(self):
