@@ -23,12 +23,150 @@ class DependencyMaintenanceTests(unittest.TestCase):
         return "/api/backup/native/dependency-maintenance/" + helper.request_id + "/" + helper.operation_id
 
     def wait_finalized(self, helper, client, path, headers):
+        last = None
+
         def complete():
+            nonlocal last
             response = client.get(path, headers=headers)
             self.assertEqual(response.status_code, 200, response.json)
+            last = response.json["dependency"]
             return response.json["dependency"] if response.json["dependency"]["state"] == "finalized" else None
 
-        return helper.wait_for(complete, "independent dependency maintenance did not finalize")
+        try:
+            return helper.wait_for(complete, "independent dependency maintenance did not finalize")
+        except AssertionError as exc:
+            raise AssertionError(str(exc) + "; last dependency state: " + repr(last)) from exc
+
+    def test_live_watcher_does_not_lose_request_while_peer_still_holds_transaction(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.backup import dependency_maintenance as maintenance, native_api as api
+
+            helper, client, headers, _, workspace, evidence = self.idle_orphan(app, base)
+            path = self.item(helper)
+            entry = {
+                "operation_id": helper.operation_id, "process": None, "reader": None,
+                "workspace": evidence["workspace"], "guard": evidence["guard"],
+                "evidence": evidence, "lease_fd": api._try_process_lease(api.RESTORE_PROCESS_LOCK_PATH),
+            }
+            self.assertIsNotNone(entry["lease_fd"])
+            api.RESTORE_DEPENDENCY_CLEANUP[helper.request_id] = entry
+            attempted = threading.Event()
+            execute = api._execute_orphan_dependency_cleanup
+
+            def observe(*args):
+                try:
+                    return execute(*args)
+                finally:
+                    attempted.set()
+
+            try:
+                with patch.object(api, "_execute_orphan_dependency_cleanup", side_effect=observe), patch.object(
+                    api, "_cleanup_dependency_resources", wraps=api._cleanup_dependency_resources,
+                ) as cleanup:
+                    api._start_dependency_cleanup_owner(app, helper.request_id, entry)
+                    helper.wait_for(lambda: api._dependency_owner_kind(helper.request_id, helper.operation_id)
+                                    == "cleanup_owner", "watcher did not become ready")
+                    current = client.get(path, headers=headers).json["dependency"]
+                    with maintenance.transaction(base):
+                        _, receipt = api._dependency_receipt_state(helper.request_id)
+                        intent = maintenance.request_cleanup(base, evidence, receipt, current["version"])
+                        self.assertTrue(attempted.wait(5), "watcher never saw the peer request")
+                        self.assertEqual(maintenance.read(base, helper.request_id, helper.operation_id), intent)
+                        self.assertTrue(workspace.is_dir())
+                    self.wait_finalized(helper, client, path, headers)
+                    self.assertEqual(cleanup.call_count, 1)
+                final = maintenance.read(base, helper.request_id, helper.operation_id)
+                self.assertEqual(final["attempt_id"], intent["attempt_id"])
+                self.assertEqual(final["attempt"], 1)
+                self.assertEqual(final["status"], "resources_cleaned")
+                self.assertFalse(workspace.exists())
+                helper.assert_available(api)
+            finally:
+                with api.RESTORE_LOCK:
+                    api.RESTORE_DEPENDENCY_CLEANUP.pop(helper.request_id, None)
+                    api._release_process_lease(entry.get("lease_fd"))
+                    entry["lease_fd"] = None
+                watcher = entry.get("watcher")
+                if watcher is not None:
+                    watcher.join(timeout=5)
+                    self.assertFalse(watcher.is_alive())
+
+    def test_live_watcher_never_repeats_an_attempt_when_failure_acknowledgement_is_busy(self):
+        with isolated_app() as (app, base):
+            from fls_manager.routes.backup import dependency_maintenance as maintenance, native_api as api
+
+            helper, client, headers, _, workspace, evidence = self.idle_orphan(app, base)
+            path = self.item(helper)
+            entry = {
+                "operation_id": helper.operation_id, "process": None, "reader": None,
+                "workspace": evidence["workspace"], "guard": evidence["guard"],
+                "evidence": evidence, "lease_fd": api._try_process_lease(api.RESTORE_PROCESS_LOCK_PATH),
+            }
+            self.assertIsNotNone(entry["lease_fd"])
+            api.RESTORE_DEPENDENCY_CLEANUP[helper.request_id] = entry
+            busy = maintenance.transaction(base)
+            held = False
+
+            def fail_cleanup(_entry):
+                nonlocal held
+                busy.__enter__()
+                held = True
+                raise OSError("cleanup failed while acknowledgement is busy")
+
+            observed = threading.Event()
+            executed = threading.Event()
+            execute = api._execute_orphan_dependency_cleanup
+
+            def complete(*args):
+                try:
+                    return execute(*args)
+                finally:
+                    executed.set()
+
+            read = maintenance.read
+            polls = 0
+
+            def observe(*args):
+                nonlocal polls
+                row = read(*args)
+                if threading.current_thread() is entry.get("watcher") and row is not None and row["status"] == "attempted":
+                    polls += 1
+                    if polls >= 3:
+                        observed.set()
+                return row
+
+            try:
+                with patch.object(api, "_cleanup_dependency_resources", side_effect=fail_cleanup) as cleanup, patch.object(
+                    api, "_execute_orphan_dependency_cleanup", side_effect=complete,
+                ):
+                    api._start_dependency_cleanup_owner(app, helper.request_id, entry)
+                    helper.wait_for(lambda: api._dependency_owner_kind(helper.request_id, helper.operation_id)
+                                    == "cleanup_owner", "watcher did not become ready")
+                    item = client.get(path, headers=headers).json["dependency"]
+                    with maintenance.transaction(base):
+                        _, receipt = api._dependency_receipt_state(helper.request_id)
+                        intent = maintenance.request_cleanup(base, evidence, receipt, item["version"])
+                    self.assertTrue(executed.wait(5), "watcher did not attempt cleanup")
+                    self.assertTrue(held)
+                    self.assertEqual(read(base, helper.request_id, helper.operation_id)["status"], "attempted")
+                    busy.__exit__(None, None, None)
+                    held = False
+                    with patch.object(maintenance, "read", side_effect=observe):
+                        self.assertTrue(observed.wait(5), "watcher did not observe the attempted request")
+                    self.assertEqual(cleanup.call_count, 1)
+                self.assertTrue(workspace.is_dir())
+                self.assertEqual(read(base, helper.request_id, helper.operation_id)["attempt_id"], intent["attempt_id"])
+            finally:
+                if held:
+                    busy.__exit__(None, None, None)
+                with api.RESTORE_LOCK:
+                    api.RESTORE_DEPENDENCY_CLEANUP.pop(helper.request_id, None)
+                    api._release_process_lease(entry.get("lease_fd"))
+                    entry["lease_fd"] = None
+                watcher = entry.get("watcher")
+                if watcher is not None:
+                    watcher.join(timeout=5)
+                    self.assertFalse(watcher.is_alive())
 
     def test_peer_cleanup_with_corrupt_or_missing_original_preserves_bytes_and_unknown_result(self):
         for missing in (False, True):

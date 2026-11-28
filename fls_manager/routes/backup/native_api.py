@@ -2885,6 +2885,10 @@ def _watch_dependency_cleanup_requests(app, request_id, entry):
                         last_orphan = orphan["attempt_id"]
                     if _execute_orphan_dependency_cleanup(app, request_id, entry, orphan):
                         return
+                    # A peer may still hold the publication transaction. Re-read
+                    # this live request; only requested (never attempted) is eligible.
+                    last_orphan = ""
+                    time.sleep(0.1)
                     continue
                 try:
                     intent = _read_dependency_cleanup_intent(request_id, entry["operation_id"])
