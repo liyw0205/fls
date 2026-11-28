@@ -14,7 +14,7 @@ from email.mime.text import MIMEText
 from email.header import Header
 from email.utils import formataddr
 
-from .config import load_config, save_config
+from .config import config_transaction, load_config, save_config
 from .paths import NOTIFY_HISTORY_FILE
 from .storage import write_json, storage_transaction
 from .data_access import directory_access
@@ -463,7 +463,7 @@ def save_full_config(cfg):
 
 
 def notify_items():
-    with storage_transaction():
+    with config_transaction():
         return _notify_items_locked()
 
 
@@ -520,7 +520,7 @@ def _notify_items_locked():
 
 
 def save_notify_items(items):
-    with storage_transaction():
+    with config_transaction():
         cfg = get_config()
         cfg["notify_items"] = items
         save_full_config(cfg)
@@ -558,16 +558,17 @@ def default_notify_ids():
 
 
 def save_default_notify_ids(ids):
-    enabled = {x.get("id") for x in enabled_notify_items()}
+    with config_transaction():
+        enabled = {x.get("id") for x in enabled_notify_items()}
 
-    result = []
-    for item_id in ids or []:
-        if item_id in enabled and item_id not in result:
-            result.append(item_id)
+        result = []
+        for item_id in ids or []:
+            if item_id in enabled and item_id not in result:
+                result.append(item_id)
 
-    cfg = get_config()
-    cfg["notify_default_ids"] = result
-    save_full_config(cfg)
+        cfg = get_config()
+        cfg["notify_default_ids"] = result
+        save_full_config(cfg)
 
 
 def unique_notify_name(channel, name="", exclude_id=""):

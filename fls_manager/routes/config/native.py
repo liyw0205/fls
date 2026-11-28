@@ -9,7 +9,7 @@ from flask import current_app, jsonify, request
 
 from .bp import bp
 from ...data_access import PanelStorageBusy
-from ...config import DEFAULT_CONFIG, THEME_OPTIONS, normalize_config_data, save_config
+from ...config import DEFAULT_CONFIG, THEME_OPTIONS, config_transaction, normalize_config_data, save_config
 from ...models import TASKS_MUTATION_LOCK
 from ...native_sessions import clear_native_session_cookie, delete_all_native_sessions
 from ...paths import CONFIG_REQUESTS_DIR
@@ -352,7 +352,7 @@ def native_config_save():
         if not isinstance(settings, dict) or not isinstance(credentials, dict) or not (settings or credentials):
             raise ValueError
         fingerprint = _secret_fingerprint(data)
-        with TASKS_MUTATION_LOCK, storage_transaction():
+        with TASKS_MUTATION_LOCK, config_transaction():
             previous = _read_receipt(request_id)
             if previous:
                 if previous["fingerprint"] != fingerprint or previous["kind"] != "save":
@@ -473,7 +473,7 @@ def apply_json_config():
     try:
         request_id, expected_revision = _validate_common(data, {"request_id", "expected_revision"})
         fingerprint = _secret_fingerprint(data)
-        with TASKS_MUTATION_LOCK, storage_transaction():
+        with TASKS_MUTATION_LOCK, config_transaction():
             previous = _read_receipt(request_id)
             if previous:
                 if previous["fingerprint"] != fingerprint or previous["kind"] != "apply":

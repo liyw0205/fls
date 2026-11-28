@@ -100,13 +100,13 @@ def reconcile_startup_state(app):
 
 
 def initialize_startup_runtime(app):
-    from .config import save_config, load_config
+    from .config import save_config
     from .scheduler import reload_scheduler
     from .logs import cleanup_logs
 
     with directory_access(write=True):
         try:
-            save_config(load_config())
+            save_config({})
         except PanelStorageBusy:
             raise
         except Exception as exc:

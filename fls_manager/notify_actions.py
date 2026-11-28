@@ -2,11 +2,11 @@ import json
 import re
 import uuid
 
-from .config import normalize_config_data
+from .config import config_transaction, normalize_config_data
 from .models import TASKS_MUTATION_LOCK
 from .paths import CONFIG_FILE, DATA_DIR
 from .proxy_actions import proxy_version
-from .storage import storage_transaction, write_json
+from .storage import write_json
 from .utils import now_str
 
 
@@ -30,7 +30,7 @@ def notification_config(*, allow_legacy=False):
 
 def notification_snapshot():
     from .notify import notify_items
-    with storage_transaction():
+    with config_transaction():
         notification_config(allow_legacy=True)
         notify_items()
         return notification_config()
@@ -132,7 +132,7 @@ def mutate_notification(data, *, load_tasks, save_config, native=False, intent_k
     target_id = uuid.uuid5(uuid.NAMESPACE_URL, "fls-notify:" + request_id).hex if action == "new" else item_id
     operation_scope = action + ":" + target_id if saving or native else ""
     path = DATA_DIR / "notify_requests" / (request_id + ".json")
-    with TASKS_MUTATION_LOCK, storage_transaction():
+    with TASKS_MUTATION_LOCK, config_transaction():
         record = None
         def write_record():
             if native:

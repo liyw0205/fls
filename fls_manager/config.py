@@ -1,5 +1,7 @@
 import os
 import shutil
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from .paths import BASE_DIR, CONFIG_FILE
 from .backup_lease import release_process_lease, try_process_lease
@@ -60,6 +62,26 @@ THEME_OPTIONS = {
     "editorial": "编辑杂志风",
     "glassmorphism": "玻璃拟态",
 }
+
+_CONFIG_TRANSACTION = threading.local()
+
+
+@contextmanager
+def config_transaction():
+    """Serialize configuration checks and publication across threads/workers."""
+    with storage_transaction():
+        if getattr(_CONFIG_TRANSACTION, "pid", None) == os.getpid():
+            yield
+            return
+        lease = try_process_lease(BASE_DIR / ".panel_config.lock")
+        if lease is None:
+            raise PanelStorageBusy()
+        try:
+            _CONFIG_TRANSACTION.pid = os.getpid()
+            yield
+        finally:
+            _CONFIG_TRANSACTION.pid = None
+            release_process_lease(lease)
 
 
 def _coerce_bool(value, default=False):
@@ -186,7 +208,7 @@ def load_config():
     return normalize_config_data(cfg)
 
 def save_config(cfg):
-    with storage_transaction():
+    with config_transaction():
         base = load_config()
         base.update(cfg or {})
         write_json(CONFIG_FILE, normalize_config_data(base))
@@ -223,7 +245,7 @@ def initialize_admin_token(token):
         if lease is None:
             raise PanelStorageBusy()
         try:
-            with storage_transaction():
+            with config_transaction():
                 if not initial_setup_required():
                     return False
                 save_config({"admin_token": token})
@@ -239,7 +261,7 @@ def get_timezone_offset_hours():
     cfg = load_config()
 
     try:
-        offset = int(cfg.get("timezone_offset_hours", 8) or 8)
+        offset = int(cfg.get("timezone_offset_hours", 8))
     except Exception:
         offset = 8
 

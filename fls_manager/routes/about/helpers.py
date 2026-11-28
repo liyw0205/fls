@@ -7,11 +7,10 @@ import threading
 import subprocess
 import shlex
 from datetime import datetime, timezone, timedelta
-from email.utils import parsedate_to_datetime
 
 from ...ui.layout import layout
 from ...ui.components import empty_table_row
-from ...utils import h, now_str, safe_name, LazyModule, prune_completed_records
+from ...utils import h, now_str, safe_name, prune_completed_records
 from ...logs import tail_file
 from ...log_access import open_log_file
 from ...daemon_log import launch_logged_command
@@ -19,6 +18,7 @@ from ...paths import BASE_DIR, DATA_DIR, LOG_DIR, SCRIPT_DIR
 from ...constants import MAIN_PROCESS_NAME, TASK_PROCESS_PREFIX
 from ...scheduler import reload_scheduler
 from ...source_update import refresh_source, update_source
+from ...network_time import fetch_network_utc_time as sample_network_utc_time
 from ...config import (
     panel_now,
     get_panel_timezone_text,
@@ -31,9 +31,6 @@ from .state import (
     ABOUT_STATE_LOCK,
     set_update_log_state,
 )
-
-requests = LazyModule("requests")
-
 
 # ============================================================
 # Git / 版本信息
@@ -801,49 +798,10 @@ def timezone_from_offset(offset):
 
 
 def fetch_network_utc_time():
-    urls = [
-        "https://www.baidu.com",
-        "https://www.qq.com",
-        "https://www.aliyun.com",
-        "https://www.cloudflare.com",
-    ]
-
-    last_error = ""
-
-    for url in urls:
-        try:
-            r = requests.head(
-                url,
-                timeout=8,
-                allow_redirects=True,
-                headers={"User-Agent": "Mozilla/5.0 FLS-Manager"},
-            )
-
-            date_header = r.headers.get("Date", "")
-
-            if not date_header:
-                r = requests.get(
-                    url,
-                    timeout=8,
-                    stream=True,
-                    headers={"User-Agent": "Mozilla/5.0 FLS-Manager"},
-                )
-                date_header = r.headers.get("Date", "")
-
-            if not date_header:
-                raise RuntimeError("响应头中没有 Date")
-
-            dt = parsedate_to_datetime(date_header)
-
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-
-            return dt.astimezone(timezone.utc)
-
-        except Exception as e:
-            last_error = f"{url}: {e}"
-
-    raise RuntimeError(f"无法从网络获取时间：{last_error}")
+    try:
+        return sample_network_utc_time()
+    except RuntimeError:
+        raise RuntimeError("无法从网络获取时间，请检查连接后重试") from None
 
 
 def parse_custom_time_with_offset(value, offset):

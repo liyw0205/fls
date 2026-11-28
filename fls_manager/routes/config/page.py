@@ -5,7 +5,7 @@ import json
 from flask import jsonify
 
 from ._common import *
-from ...config import DEFAULT_CONFIG, normalize_config_data
+from ...config import DEFAULT_CONFIG, config_transaction, normalize_config_data
 from ...models import TASKS_MUTATION_LOCK
 from ...paths import CONFIG_FILE, CONFIG_APPLY_STATE_FILE
 from ...storage import storage_transaction, read_json, write_json
@@ -116,7 +116,7 @@ def config_apply():
         from .native import apply_json_config
         return apply_json_config()
     try:
-        with TASKS_MUTATION_LOCK:
+        with TASKS_MUTATION_LOCK, config_transaction():
             cfg, _revision = _config_snapshot()
             state = _apply_saved_config(cfg)
     except Exception as e:
@@ -293,7 +293,7 @@ def config_page():
 
         with TASKS_MUTATION_LOCK:
             try:
-                with storage_transaction():
+                with config_transaction():
                     current_cfg, current_revision = _config_snapshot()
                     if current_revision != revision:
                         return _render_config_form(draft, current_revision, "配置在保存期间已变更，未覆盖新配置。请合并后重试。", 409, current_cfg=current_cfg)
