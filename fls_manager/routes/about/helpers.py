@@ -18,6 +18,7 @@ from ...daemon_log import launch_logged_command
 from ...paths import BASE_DIR, DATA_DIR, LOG_DIR, SCRIPT_DIR
 from ...constants import MAIN_PROCESS_NAME, TASK_PROCESS_PREFIX
 from ...scheduler import reload_scheduler
+from ...source_update import refresh_source, update_source
 from ...config import (
     panel_now,
     get_panel_timezone_text,
@@ -282,47 +283,6 @@ def about_job_running(job_id):
     return bool(info.get("running"))
 
 
-def run_git_logged(job_id, log_file, args, timeout=120):
-    cmd = ["git"] + list(args)
-
-    append_job_log(log_file, "")
-    append_job_log(log_file, "$ " + " ".join(cmd))
-    append_job_log(log_file, f"cwd: {BASE_DIR}")
-    append_job_log(log_file, "------------------------------------------------------------")
-
-    try:
-        r = subprocess.run(
-            cmd,
-            cwd=str(BASE_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout,
-        )
-
-        output = r.stdout or ""
-
-        if output:
-            append_job_log(log_file, output.rstrip())
-        else:
-            append_job_log(log_file, "无输出")
-
-        append_job_log(log_file, "------------------------------------------------------------")
-        append_job_log(log_file, f"命令结束，退出码：{r.returncode}")
-
-        return r.returncode == 0, output.strip()
-
-    except subprocess.TimeoutExpired as e:
-        msg = f"命令超时：{e}"
-        append_job_log(log_file, msg)
-        return False, msg
-
-    except Exception as e:
-        msg = f"命令异常：{e}"
-        append_job_log(log_file, msg)
-        return False, msg
-
-
 def refresh_log_worker(job_id):
     info = ABOUT_JOBS.get(job_id)
 
@@ -342,21 +302,9 @@ def refresh_log_worker(job_id):
     append_job_log(log_file, "============================================================")
 
     try:
-        if not git_available():
-            raise RuntimeError("系统未安装 git")
-
-        if not is_git_repo():
-            raise RuntimeError(f"当前目录不是 Git 仓库：{BASE_DIR}")
-
-        ok, out = run_git_logged(
-            job_id,
-            log_file,
-            ["fetch", "--all", "--prune"],
-            timeout=120,
-        )
-
-        if not ok:
-            raise RuntimeError(out or "git fetch 失败")
+        refresh_source(progress=lambda stage: append_job_log(
+            log_file, "正在刷新远程源码" if stage == "fetching" else "远程源码已刷新",
+        ))
 
         remote_update = get_remote_update_info()
         set_update_log_state(
@@ -390,7 +338,7 @@ def refresh_log_worker(job_id):
         append_job_log(log_file, f"错误: {e}")
 
 
-def update_version_worker(job_id, version):
+def update_version_worker(job_id, version, expected_head=None):
     info = ABOUT_JOBS.get(job_id)
 
     if not info:
@@ -413,59 +361,18 @@ def update_version_worker(job_id, version):
     after_version = "-"
 
     try:
-        if not git_available():
-            raise RuntimeError("系统未安装 git")
-
-        if not is_git_repo():
-            raise RuntimeError(f"当前目录不是 Git 仓库：{BASE_DIR}")
-
-        before_version = git_text(["rev-parse", "--short", "HEAD"], default="-")
-        append_job_log(log_file, f"更新前版本: {before_version}")
-
-        fetch_ok, fetch_out = run_git_logged(
-            job_id,
-            log_file,
-            ["fetch", "--all", "--prune"],
-            timeout=120,
+        stages = {
+            "checking": "核对源码版本与本地修改",
+            "fetching": "正在刷新远程源码",
+            "switching": "正在切换源码，保留本地文件与恢复记录",
+            "verified": "源码版本已核对，运行中的面板仍需重启后生效",
+        }
+        result = update_source(
+            version, expected_head=expected_head,
+            progress=lambda stage: append_job_log(log_file, stages[stage]),
         )
-        if not fetch_ok:
-            raise RuntimeError(fetch_out or "git fetch 失败")
-
-        reset_ok, reset_out = run_git_logged(
-            job_id,
-            log_file,
-            ["reset", "--hard", "HEAD"],
-            timeout=120,
-        )
-        if not reset_ok:
-            raise RuntimeError(reset_out or "git reset --hard 失败")
-
-        clean_ok, clean_out = run_git_logged(
-            job_id,
-            log_file,
-            [
-                "clean",
-                "-fd",
-                "-e", "data/",
-                "-e", "scripts/",
-                "-e", "log/",
-                "-e", ".venv/",
-            ],
-            timeout=120,
-        )
-        if not clean_ok:
-            raise RuntimeError(clean_out or "git clean -fd 失败")
-
-        checkout_ok, checkout_out = run_git_logged(
-            job_id,
-            log_file,
-            ["checkout", version],
-            timeout=120,
-        )
-        if not checkout_ok:
-            raise RuntimeError(checkout_out or "git checkout 失败")
-
-        after_version = git_text(["rev-parse", "--short", "HEAD"], default="-")
+        before_version = result["before"][:12]
+        after_version = result["after"][:12]
         append_job_log(log_file, "")
         append_job_log(log_file, f"更新后版本: {after_version}")
 

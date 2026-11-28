@@ -23,7 +23,7 @@ from fls_manager.process_tree import WindowsJob, _posix_group_running
 class DirectoryProcess:
     def __init__(self, command, *, workspace, cwd, env, lease_path, pass_fds=(), job_lease_path=None,
                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, shell=False, stop_grace_seconds=0,
-                 restore_lease_fd=None):
+                 restore_lease_fd=None, admission_lease_paths=()):
         if not 0 <= stop_grace_seconds <= 10:
             raise ValueError("invalid command stop grace period")
         if os.name != "nt" and not (
@@ -44,6 +44,7 @@ class DirectoryProcess:
             "command": command, "cwd": str(cwd), "lease_path": str(lease_path),
             "pass_fds": list(pass_fds),
             "job_lease_path": str(job_lease_path) if job_lease_path is not None else None,
+            "admission_lease_paths": [str(path) for path in admission_lease_paths],
             "shell": shell, "stop_grace_seconds": stop_grace_seconds,
             "restore_owner": restore_lease_fd is not None,
             "log_lease_paths": sorted({
@@ -165,7 +166,13 @@ def _supervise(result_path):
         release_process_lease(job_lease)
         raise RuntimeError("directory restore is active")
     log_leases = []
+    admission_leases = []
     try:
+        for path in configuration.get("admission_lease_paths", []):
+            admission = try_process_lease(path, create=False, shared=True)
+            if admission is None:
+                raise RuntimeError("command admission is no longer active")
+            admission_leases.append(admission)
         for path in configuration.get("log_lease_paths", []):
             log_lease = try_process_lease(path, create=False, shared=True)
             if log_lease is None:
@@ -174,6 +181,8 @@ def _supervise(result_path):
     except BaseException:
         for log_lease in reversed(log_leases):
             release_process_lease(log_lease)
+        for admission in reversed(admission_leases):
+            release_process_lease(admission)
         release_process_lease(job_lease)
         release_process_lease(lease)
         raise
@@ -283,6 +292,8 @@ def _supervise(result_path):
                             time.sleep(0.05)
             for log_lease in reversed(log_leases):
                 release_process_lease(log_lease)
+            for admission in reversed(admission_leases):
+                release_process_lease(admission)
             release_process_lease(job_lease)
             release_process_lease(lease)
 
