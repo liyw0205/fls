@@ -49,6 +49,7 @@ jobs:
           PYTHONUTF8: '1'
         run: >-
           python -m pytest -q tests/test_fixture_paths.py tests/test_native_storage_busy.py
+          tests/test_native_dashboard.py
           tests/test_native_setup.py
           tests/test_native_service_info.py
           tests/test_panel_instance_identity.py
@@ -317,6 +318,7 @@ jobs:
           tests/test_backup_limits.py
           tests/test_storage_notify_proxy.py
           tests/test_history_native_api.py
+          tests/test_native_dashboard.py
           tests/test_history_performance.py
           tests/test_native_config_api.py
           tests/test_config_apply_recovery.py

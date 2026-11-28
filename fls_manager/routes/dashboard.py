@@ -29,6 +29,7 @@ from ..sensitive import mask_sensitive_text
 from ..state import PANEL_START_TIME, PANEL_START_STR
 from ..constants import MAIN_PROCESS_NAME, TASK_PROCESS_PREFIX
 from ..scheduler import get_scheduler_state, reload_scheduler
+from ..data_access import directory_access
 
 bp = Blueprint("dashboard", __name__)
 
@@ -764,28 +765,63 @@ def get_panel_cpu_status():
     return f"{current:.1f}%", f"{_PANEL_CPU_PEAK:.1f}%"
 
 
+def _dashboard_resources():
+    def byte_count(value):
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    mem = read_mem_info()
+    total, available = mem.get("MemTotal"), mem.get("MemAvailable")
+    ram = None
+    if byte_count(total) and total > 0 and byte_count(available) and available <= total:
+        ram = {"total_bytes": total, "used_bytes": total - available, "available_bytes": available}
+    disk = None
+    try:
+        usage = shutil.disk_usage(str(BASE_DIR))
+    except OSError:
+        usage = None
+    if usage is not None and all(byte_count(value) for value in usage) and usage.total > 0:
+        if usage.used + usage.free <= usage.total:
+            disk = {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free}
+    rss = get_process_rss()
+    return {
+        "ram": ram,
+        "disk": disk,
+        "process_rss_bytes": rss if byte_count(rss) and rss > 0 else None,
+        "load_average": get_load_avg_text(),
+        "cpu_peak_period": panel_cpu_peak_slot_text(),
+    }
+
+
 @bp.route("/api/dashboard/runtime")
 def api_dashboard_runtime():
-    """
-    仪表盘动态数据。
-
-    用于前端定时刷新：
-    - 当前时间
-    - 面板已运行时间
-    - 面板当前 CPU
-    - 面板峰值 CPU
-    """
-    panel_cpu_current, panel_cpu_peak = get_panel_cpu_status()
-
-    return jsonify({
-        "ok": True,
-        "current_time": panel_now().strftime("%Y-%m-%d %H:%M:%S"),
-        "timezone": get_panel_timezone_text(),
-        "panel_uptime": fmt_duration(time.time() - PANEL_START_TIME),
-        "system_cpu_percent": get_cpu_percent(),
-        "panel_cpu_current": panel_cpu_current,
-        "panel_cpu_peak": panel_cpu_peak,
-    })
+    """Keep legacy runtime fields and add bounded native overview data."""
+    with directory_access():
+        history, _ = query_task_history(
+            statuses=("failed", "timeout", "start_failed", "unknown"), limit=8, include_total=False,
+        )
+        history_fields = (
+            "id", "task_id", "task_name", "status", "start_at", "end_at",
+            "duration_seconds", "return_code", "retry_attempt", "max_retries",
+        )
+        incidents = []
+        for item in history:
+            public = _history_api_item(item)
+            incidents.append({key: public[key] for key in history_fields})
+        panel_cpu_current, panel_cpu_peak = get_panel_cpu_status()
+        response = jsonify({
+            "ok": True,
+            "current_time": panel_now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timezone": get_panel_timezone_text(),
+            "panel_uptime": fmt_duration(time.time() - PANEL_START_TIME),
+            "system_cpu_percent": get_cpu_percent(),
+            "panel_cpu_current": panel_cpu_current,
+            "panel_cpu_peak": panel_cpu_peak,
+            "dashboard_version": 1,
+            "resources": _dashboard_resources(),
+            "abnormal_history": incidents,
+        })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.route("/scheduler/reload", methods=["POST"])

@@ -66,7 +66,7 @@ class NativeStorageBusyTests(unittest.TestCase):
             restoring = self.restore_after_auth(app)
             for warm in (False, True):
                 for path in ("/api/status", "/api/tasks", "/api/task/a", "/api/collections",
-                             "/api/scheduler/status"):
+                             "/api/scheduler/status", "/api/dashboard/runtime"):
                     with self.subTest(warm=warm, path=path):
                         if warm:
                             self.assertEqual(client.get(path).status_code, 200)
