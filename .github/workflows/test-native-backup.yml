@@ -91,6 +91,7 @@ jobs:
           tests/test_native_proxy_receipts.py tests/test_native_proxy_check_receipts.py
           tests/test_native_notify_receipts.py tests/test_native_notify_delivery_receipts.py
           tests/test_native_task_save_receipts.py tests/test_native_script_file_receipts.py
+          tests/test_native_script_rename_receipts.py
           tests/test_native_action_receipts.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
   time_configuration:

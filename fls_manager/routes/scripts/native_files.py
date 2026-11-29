@@ -29,6 +29,7 @@ from ...script_rename import (
     get_script_rename,
     rename_preview,
     resume_script_rename,
+    reload_script_rename,
     ScriptReferenceLimitError,
     script_delete_preview,
     validate_new_name,
@@ -141,6 +142,7 @@ def _rename_operation_payload(record):
         "destination": record["destination"],
         "status": record.get("status", "unknown"),
         "finished": record.get("status") in RENAME_TERMINAL,
+        "reload_available": record.get("status") == "tasks_saved" and type(record.get("rollback")) is bool,
         "updated_at": record.get("updated_at", ""),
         "actual": {
             "source_exists": source.exists(),
@@ -517,6 +519,28 @@ def api_script_rename():
     data, error = _json_body()
     if error is not None:
         return error
+    if "record_result" in data or "request_id" in data:
+        return _record_rename_script(data)
+    return _rename_script(data)
+
+
+def _record_rename_script(data, operation_id=None):
+    from ...script_rename_actions import ScriptRenameActionError, record_rename_action
+
+    try:
+        if operation_id is None:
+            body, status = record_rename_action(data, action="rename", operation_id=data.get("operation_id"),
+                key=current_app.secret_key, mutate=_rename_script)
+        else:
+            body, status = record_rename_action(data, action=data.get("action"), operation_id=operation_id,
+                key=current_app.secret_key, mutate=lambda value, **kwargs:
+                    _recover_script_rename(operation_id, value, recorded=True, **kwargs))
+        return _response(body, status)
+    except ScriptRenameActionError as exc:
+        return _error("原改名请求记录不可用，未重复执行操作", exc.status, exc.code)
+
+
+def _rename_script(data, *, before_write=None, on_checkpoint=None):
     if set(data) != {"path", "new_name", "revision", "operation_id", "references"}:
         return _error("请求字段无效", 400, "invalid_body")
     raw_path = data.get("path")
@@ -592,7 +616,8 @@ def api_script_rename():
                     },
                 }, 409)
             updates = validate_rename_updates(references, form, source, destination)
-            record = begin_script_rename(source, destination, operation_id, updates)
+            record = begin_script_rename(source, destination, operation_id, updates,
+                                         before_write=before_write, on_checkpoint=on_checkpoint)
     except FileNotFoundError:
         return _error("源文件或目录不存在", 404, "not_found")
     except ScriptFileConflict:
@@ -653,14 +678,28 @@ def api_script_rename_recovery(operation_id):
     data, error = _json_body()
     if error is not None:
         return error
-    if set(data) != {"action"} or data.get("action") not in ("resume", "rollback"):
+    if "record_result" in data or "request_id" in data:
+        return _record_rename_script(data, operation_id)
+    return _recover_script_rename(operation_id, data)
+
+
+def _recover_script_rename(operation_id, data, *, recorded=False, before_write=None, on_checkpoint=None):
+    if set(data) != {"action"} or data.get("action") not in (("resume", "rollback", "reload") if recorded else ("resume", "rollback")):
         return _error("action 必须是 resume 或 rollback", 400, "invalid_action")
     try:
         with TASKS_MUTATION_LOCK, TASK_FILES_LOCK:
             record = get_script_rename(operation_id)
             if not record:
                 return _error("重命名记录不存在", 404, "not_found")
-            record = resume_script_rename(record, rollback=data["action"] == "rollback")
+            if recorded and record.get("status") in RENAME_TERMINAL:
+                return _error("该改名已结束，未执行新的恢复操作", 409, "operation_finished")
+            if data["action"] == "reload":
+                if record.get("status") != "tasks_saved" or type(record.get("rollback")) is not bool:
+                    return _error("该改名没有可单独重载的保存结论", 409, "reload_unavailable")
+                record = reload_script_rename(record, before_write=before_write, on_checkpoint=on_checkpoint)
+            else:
+                record = resume_script_rename(record, rollback=data["action"] == "rollback",
+                                              before_write=before_write, on_checkpoint=on_checkpoint)
             operation = _rename_operation_payload(record)
     except ScriptFileConflict:
         record = get_script_rename(operation_id)

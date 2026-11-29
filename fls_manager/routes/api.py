@@ -78,6 +78,18 @@ def api_script_file_receipt(request_id):
     return _action_receipt("script_file", request_id)
 
 
+@bp.get("/api/script-rename-actions/capabilities")
+def api_script_rename_capabilities():
+    response = jsonify(ok=True, script_rename_receipts=1)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.get("/api/script-rename-actions/requests/<request_id>")
+def api_script_rename_receipt(request_id):
+    return _action_receipt("script_rename", request_id)
+
+
 @bp.get("/api/env/action-requests/<request_id>")
 def api_global_env_receipt(request_id):
     return _action_receipt("global_env", request_id)

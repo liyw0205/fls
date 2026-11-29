@@ -240,9 +240,18 @@ def _check_not_running(record):
                 raise ScriptFileConflict("相关脚本仍在调试，请先停止调试后重试")
 
 
-def _move_no_replace(source, destination):
+def _move_no_replace(source, destination, *, durable=False):
     if destination.exists() or destination.is_symlink():
         raise ScriptFileConflict("目标已存在，未覆盖目标")
+    if durable and os.name == "nt":
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        api.MoveFileExW.restype = wintypes.BOOL
+        if not api.MoveFileExW(str(source), str(destination), 0x8):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
     if source.is_file():
         moved = False
         link = getattr(os, "link", None)
@@ -341,9 +350,8 @@ def _validate_task_states(record, tasks, source, destination, rollback):
             raise ScriptFileConflict("相关任务已删除或引用发生冲突，请检查任务后恢复，不会覆盖任务修改")
 
 
-def resume_script_rename(record, rollback=False):
+def resume_script_rename(record, rollback=False, *, before_write=None, on_checkpoint=None):
     from .models import TASKS_MUTATION_LOCK, load_tasks, mutate_tasks
-    from .scheduler import reload_scheduler
     from .task_file_coordination import TASK_FILES_LOCK
 
     with TASKS_MUTATION_LOCK, TASK_FILES_LOCK:
@@ -364,8 +372,14 @@ def resume_script_rename(record, rollback=False):
         _validate_task_states(record, load_tasks(), source, destination, rollback)
         desired = source if rollback else destination
         other = destination if rollback else source
+        if before_write is not None:
+            before_write()
+        record["rollback"] = rollback
         if not desired.exists():
-            _move_no_replace(other, desired)
+            if on_checkpoint is None:
+                _move_no_replace(other, desired)
+            else:
+                _move_no_replace(other, desired, durable=True)
         elif other.exists():
             # A crash between link and unlink leaves both names on the same inode.
             if not desired.is_file() or not other.is_file():
@@ -391,26 +405,64 @@ def resume_script_rename(record, rollback=False):
         mutate_tasks(update_tasks)
         record["status"] = "tasks_saved"
         save_script_rename(record)
-        try:
-            reload_scheduler()
-        except PanelStorageBusy:
-            raise
-        except Exception as e:
-            record["error"] = f"文件和任务引用已更新，但调度器重载失败：{e}"
-            save_script_rename(record)
-            raise RuntimeError(record["error"]) from e
-        record["status"] = "rolled_back" if rollback else "succeeded"
-        record["error"] = ""
+        return _finish_script_rename(record, rollback, on_checkpoint)
+
+
+def _finish_script_rename(record, rollback, on_checkpoint):
+    from .scheduler import reload_scheduler
+
+    try:
+        reload_scheduler()
+    except PanelStorageBusy:
+        raise
+    except Exception as e:
+        record["error"] = f"文件和任务引用已更新，但调度器重载失败：{e}"
         save_script_rename(record)
-        return record
+        if on_checkpoint is not None:
+            on_checkpoint(record, reload_failed=True)
+        raise RuntimeError(record["error"]) from e
+    record["status"] = "rolled_back" if rollback else "succeeded"
+    record["error"] = ""
+    save_script_rename(record)
+    if on_checkpoint is not None:
+        on_checkpoint(record)
+    return record
 
 
-def begin_script_rename(source, destination, operation_id, updates):
+def reload_script_rename(record, *, before_write=None, on_checkpoint=None):
+    from .models import TASKS_MUTATION_LOCK, load_tasks
+    from .task_file_coordination import TASK_FILES_LOCK
+
+    with TASKS_MUTATION_LOCK, TASK_FILES_LOCK:
+        if record.get("status") != "tasks_saved" or type(record.get("rollback")) is not bool:
+            raise ScriptFileConflict("该改名没有可单独重载的已保存方向，请检查后明确恢复或回滚")
+        _check_not_running(record)
+        rollback = record["rollback"]
+        source = script_file_target(record["source"])
+        destination = script_file_target(record["destination"])
+        desired, other = (source, destination) if rollback else (destination, source)
+        if not desired.exists() or other.exists() or rename_identity(desired) != record["identity"]:
+            raise ScriptFileConflict("当前文件与原保存状态不符，未重载调度器")
+        tasks = load_tasks()
+        _validate_task_states(record, tasks, source, destination, rollback)
+        by_id = {task["id"]: task for task in tasks}
+        for update in record["updates"]:
+            values = update["before"] if rollback else update["after"]
+            if any(by_id[update["id"]].get(key, "") != value for key, value in values.items()):
+                raise ScriptFileConflict("当前任务引用与原保存状态不符，未重载调度器")
+        if before_write is not None:
+            before_write()
+        return _finish_script_rename(record, rollback, on_checkpoint)
+
+
+def begin_script_rename(source, destination, operation_id, updates, *, before_write=None, on_checkpoint=None):
     record = {"id": operation_id, "source": str(source.relative_to(SCRIPT_DIR.resolve())),
               "destination": str(destination.relative_to(SCRIPT_DIR.resolve())), "identity": rename_identity(source),
               "updates": updates, "status": "prepared", "error": "", "created_at": now_str()}
     _check_not_running(record)
     if pending_script_rename(path=source) or pending_script_rename(path=destination):
         raise ScriptFileConflict("路径存在待恢复重命名，请先完成恢复")
+    if before_write is not None:
+        before_write()
     save_script_rename(record)
-    return resume_script_rename(record)
+    return resume_script_rename(record, before_write=before_write, on_checkpoint=on_checkpoint)
