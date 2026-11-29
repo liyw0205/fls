@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from flask import jsonify, request
+from flask import current_app, jsonify, request
 from werkzeug.datastructures import MultiDict
 
 from . import bp
@@ -61,8 +61,9 @@ def _json_body():
     if len(raw) > SCRIPT_FILE_REQUEST_MAX_BYTES:
         return None, _error("请求内容超过限制", 413, "request_too_large")
     try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        from ...action_receipts import _unique
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (UnicodeDecodeError, ValueError):
         return None, _error("JSON 格式无效", 400, "invalid_json")
     if not isinstance(value, dict):
         return None, _error("请求字段无效", 400, "invalid_body")
@@ -305,6 +306,18 @@ def api_script_file():
     if error is not None:
         return error
 
+    if "record_result" in data:
+        from ...script_file_actions import ScriptFileActionError, record_file_action
+        try:
+            body, status = record_file_action(data, request.method, key=current_app.secret_key,
+                                              mutate=_mutate_script_file, max_bytes=SCRIPT_FILE_MAX_BYTES)
+        except ScriptFileActionError as exc:
+            return _error("原文件操作结果无法确认，请查询原请求", exc.status, exc.code)
+        return _response(body, status)
+    return _mutate_script_file(data)
+
+
+def _mutate_script_file(data, *, before_write=None):
     if request.method == "DELETE":
         if set(data) != {"path", "revision", "confirm_references"}:
             return _error("请求字段无效", 400, "invalid_body")
@@ -337,6 +350,8 @@ def api_script_file():
                         "preview": preview,
                     }, 409)
                 _assert_script_not_running(target, preview["references"])
+                if before_write is not None:
+                    before_write(target)
                 target.unlink()
         except FileNotFoundError:
             return _error("脚本文件不存在", 404, "not_found")
@@ -375,6 +390,8 @@ def api_script_file():
                     return _error("目标已存在，未覆盖", 409, "target_exists")
                 if not target.parent.is_dir():
                     return _error("上级目录不存在", 404, "parent_not_found")
+                if before_write is not None:
+                    before_write(target)
                 if kind == "directory":
                     target.mkdir()
                 else:
@@ -430,6 +447,8 @@ def api_script_file():
                     "msg": "文件已被其他操作修改，未覆盖当前文件",
                     "current": _file_payload(path, current_content, current_revision, metadata),
                 }, 409)
+            if before_write is not None:
+                before_write(target)
             publish_script_file(target, path, content, revision, metadata)
             saved_content, saved_revision, saved_metadata = script_file_snapshot(
                 target, path, max_bytes=SCRIPT_FILE_MAX_BYTES,
