@@ -4,6 +4,8 @@ import json
 import os
 import re
 import stat
+import uuid
+from datetime import datetime
 
 from . import backup_commit
 from .data_access import PanelStorageBusy, directory_access
@@ -15,7 +17,7 @@ _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_sav
                 "collection_delete": "collection_delete_requests", "global_env": "global_env_requests",
                 "config_save": "config_requests", "config_apply": "config_requests",
                 "proxy_config": "proxy_requests", "proxy_check": "proxy_checks",
-                "notify_config": "notify_requests"}
+                "notify_config": "notify_requests", "notify_delivery": "native_notify_deliveries"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -40,7 +42,7 @@ def _target(value):
 
 
 def _read(kind, request_id):
-    limit = 64 * 1024 if kind == "proxy_check" else _LIMIT
+    limit = 16 * 1024 if kind == "notify_delivery" else 64 * 1024 if kind == "proxy_check" else _LIMIT
     directory = DATA_DIR / _DIRECTORIES[kind]
     path = directory / (request_id + ".json")
     with directory_access():
@@ -187,6 +189,31 @@ def _notify_config(row, intent_key):
                 [{"target_id": target, "status": "succeeded" if complete else "unknown"}]}
 
 
+def _notify_delivery(row, intent_key):
+    from .notify_deliveries import validate_delivery_receipt
+    validate_delivery_receipt(row["request_id"], row, intent_key)
+    complete = row["state"] == "completed"
+    status, code = row["status"], row["code"]
+    for field in ("created_at", "updated_at"):
+        value = row.get(field)
+        if (not isinstance(value, str) or len(value) != 19
+                or datetime.strptime(value, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S") != value):
+            raise ValueError("invalid delivery checkpoint timestamp")
+    if (row["kind"] == "test" and (row["attempt"] != 1 or row["delivery_id"] !=
+            uuid.uuid5(uuid.NAMESPACE_URL, "fls-native-notify-test:" + row["request_id"]).hex)
+            or row["kind"] == "retry" and row["attempt"] < 2
+            or not complete and (status != "running" or code != "")
+            or complete and (status == "running"
+                or status == "succeeded" and code != "accepted"
+                or status == "failed" and code not in ("invalid_config", "start_failed")
+                or status == "unknown" and code not in ("upstream_rejected", "invalid_response", "network_error",
+                    "timeout", "response_limit", "redirect", "interrupted"))):
+        raise ValueError("contradictory delivery checkpoint")
+    return {"action": row["kind"], "state": "recorded" if complete else "unknown",
+            "delivery_id": row["delivery_id"], "attempt": row["attempt"],
+            "status": status if complete else "unknown", "code": code if complete else "interrupted"}
+
+
 def _proxy_check(row, intent_key):
     from .proxy_checks import ERRORS, validate_check_receipt, valid_id
     validate_check_receipt(row["request_id"], row, intent_key)
@@ -246,6 +273,7 @@ def get_receipt(kind, request_id, *, intent_key=None):
                 else _proxy(row, intent_key) if kind == "proxy_config"
                 else _proxy_check(row, intent_key) if kind == "proxy_check"
                 else _notify_config(row, intent_key) if kind == "notify_config"
+                else _notify_delivery(row, intent_key) if kind == "notify_delivery"
                 else _collection(kind, row))
         return {"request_id": request_id, "kind": kind, **body}
     except ActionReceiptError:

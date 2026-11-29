@@ -78,6 +78,11 @@ def api_notify_config_receipt(request_id):
     return _action_receipt("notify_config", request_id)
 
 
+@bp.get("/api/notify/delivery-action-requests/<request_id>")
+def api_notify_delivery_receipt(request_id):
+    return _action_receipt("notify_delivery", request_id)
+
+
 @bp.get("/api/collection/requests/save/<request_id>")
 def api_collection_save_receipt(request_id):
     return _action_receipt("collection_save", request_id)

@@ -87,6 +87,10 @@ def _read(request_id, key):
     record = _read_json(REQUEST_DIR / (request_id + ".json"), 16 * 1024)
     if record is None:
         return None
+    return validate_delivery_receipt(request_id, record, key)
+
+
+def validate_delivery_receipt(request_id, record, key):
     if (not isinstance(record, dict) or record.get("request_id") != request_id
         or record.get("kind") not in ("test", "retry")
         or record.get("state") not in ("prepared", "running", "completed")
