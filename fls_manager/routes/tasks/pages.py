@@ -2,7 +2,7 @@ import uuid
 from math import ceil
 from urllib.parse import quote, urlparse
 
-from flask import request, redirect, abort, jsonify
+from flask import request, redirect, abort, jsonify, current_app
 
 from . import bp
 from .forms import (
@@ -595,6 +595,21 @@ def _task_api_error(message, status):
     return jsonify({"ok": False, "msg": str(message)}), status
 
 
+def _recorded_task_save(data, task_id=None):
+    from ...task_saves import TaskSaveError, save_task
+    try:
+        body, status = save_task(data, task_id, key=current_app.secret_key,
+            parse_task=_task_from_api_payload, validate_task=_validate_task_form,
+            reload_scheduler=reload_scheduler)
+    except TaskSaveError as exc:
+        body, status = {"ok": False, "error_code": exc.code,
+                        "msg": "任务原请求结果无法确认，请查询原回执，不要重复保存"}, exc.status
+    response = jsonify(body)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @bp.route("/api/tasks/form-options")
 def api_task_form_options():
     collections = sorted(
@@ -635,6 +650,8 @@ def api_task_create():
     if not request.is_json:
         return _task_api_error("请求必须使用 JSON", 415)
     data = request.get_json(silent=True)
+    if isinstance(data, dict) and "record_result" in data:
+        return _recorded_task_save(data)
     if not isinstance(data, dict) or set(data) - {"request_id", "task"}:
         return _task_api_error("请求字段无效", 400)
 
@@ -708,6 +725,8 @@ def api_task_update(task_id):
     if not request.is_json:
         return _task_api_error("请求必须使用 JSON", 415)
     data = request.get_json(silent=True)
+    if isinstance(data, dict) and "record_result" in data:
+        return _recorded_task_save(data, task_id)
     if not isinstance(data, dict) or set(data) - {"expected_updated_at", "task"}:
         return _task_api_error("请求字段无效", 400)
     expected_updated_at = data.get("expected_updated_at")

@@ -53,6 +53,18 @@ def api_task_receipt(request_id):
     return _action_receipt("task", request_id)
 
 
+@bp.get("/api/task/save-requests/<request_id>")
+def api_task_save_receipt(request_id):
+    return _action_receipt("task_save", request_id)
+
+
+@bp.get("/api/tasks/save-capabilities")
+def api_task_save_capabilities():
+    response = jsonify(ok=True, task_save_receipts=1)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @bp.get("/api/env/action-requests/<request_id>")
 def api_global_env_receipt(request_id):
     return _action_receipt("global_env", request_id)

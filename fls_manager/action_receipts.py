@@ -17,7 +17,8 @@ _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_sav
                 "collection_delete": "collection_delete_requests", "global_env": "global_env_requests",
                 "config_save": "config_requests", "config_apply": "config_requests",
                 "proxy_config": "proxy_requests", "proxy_check": "proxy_checks",
-                "notify_config": "notify_requests", "notify_delivery": "native_notify_deliveries"}
+                "notify_config": "notify_requests", "notify_delivery": "native_notify_deliveries",
+                "task_save": "task_save_requests"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -42,7 +43,7 @@ def _target(value):
 
 
 def _read(kind, request_id):
-    limit = 16 * 1024 if kind == "notify_delivery" else 64 * 1024 if kind == "proxy_check" else _LIMIT
+    limit = 16 * 1024 if kind in ("notify_delivery", "task_save") else 64 * 1024 if kind == "proxy_check" else _LIMIT
     directory = DATA_DIR / _DIRECTORIES[kind]
     path = directory / (request_id + ".json")
     with directory_access():
@@ -268,6 +269,10 @@ def get_receipt(kind, request_id, *, intent_key=None):
         raise ActionReceiptError("invalid_action_request", 400)
     try:
         row = _read(kind, request_id)
+        if kind == "task_save":
+            from .task_saves import public_receipt, validate_receipt
+            return {"request_id": request_id, "kind": kind,
+                    **public_receipt(validate_receipt(request_id, row, intent_key))}
         body = (_task(row) if kind == "task" else _global_env(row) if kind == "global_env"
                 else _config(kind, row) if kind in ("config_save", "config_apply")
                 else _proxy(row, intent_key) if kind == "proxy_config"
