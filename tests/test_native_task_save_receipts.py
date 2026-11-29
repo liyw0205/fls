@@ -105,8 +105,8 @@ class NativeTaskSaveReceiptTests(unittest.TestCase):
     def test_capabilities_and_missing_invalid_query_are_readonly_and_authenticated(self):
         with isolated_app() as (app, root):
             client = app.test_client()
-            self.assertEqual(client.get("/api/tasks/save-capabilities").status_code, 401)
-            response = client.get("/api/tasks/save-capabilities", headers=self.headers)
+            self.assertEqual(client.get("/api/task-save/capabilities").status_code, 401)
+            response = client.get("/api/task-save/capabilities", headers=self.headers)
             self.assertEqual(response.status_code, 200, response.json)
             self.assertEqual(response.json, {"ok": True, "task_save_receipts": 1})
             self.assertEqual(response.headers["Cache-Control"], "no-store")

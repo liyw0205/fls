@@ -58,6 +58,7 @@ def api_task_save_receipt(request_id):
     return _action_receipt("task_save", request_id)
 
 
+@bp.get("/api/task-save/capabilities")
 @bp.get("/api/tasks/save-capabilities")
 def api_task_save_capabilities():
     response = jsonify(ok=True, task_save_receipts=1)
