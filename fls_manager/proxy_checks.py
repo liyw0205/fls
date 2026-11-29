@@ -83,12 +83,16 @@ def _read(check_id, key):
     row = _read_json(CHECK_DIR / (check_id + ".json"), 64 * 1024)
     if row is None:
         return None
+    validate_check_receipt(check_id, row, key)
+    return row
+
+
+def validate_check_receipt(check_id, row, key):
     if (not isinstance(row, dict) or row.get("id") != check_id or row.get("status") not in STATES
         or row.get("kind") not in ("test", "quality") or row.get("source") not in ("saved", "draft")
         or not isinstance(row.get("signature"), str)
         or not hmac.compare_digest(row["signature"], _fingerprint({k: v for k, v in row.items() if k != "signature"}, key))):
         raise RuntimeError("检测记录无法验证")
-    return row
 
 
 def _save(row, key):

@@ -14,7 +14,7 @@ from .task_bulk import BULK_ACTIONS
 _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_save_requests",
                 "collection_delete": "collection_delete_requests", "global_env": "global_env_requests",
                 "config_save": "config_requests", "config_apply": "config_requests",
-                "proxy_config": "proxy_requests"}
+                "proxy_config": "proxy_requests", "proxy_check": "proxy_checks"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -39,6 +39,7 @@ def _target(value):
 
 
 def _read(kind, request_id):
+    limit = 64 * 1024 if kind == "proxy_check" else _LIMIT
     directory = DATA_DIR / _DIRECTORIES[kind]
     path = directory / (request_id + ".json")
     with directory_access():
@@ -53,14 +54,14 @@ def _read(kind, request_id):
             raise ActionReceiptError("action_receipt_missing", 404)
         with os.fdopen(open_receipt(path), "rb") as stream:
             info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _LIMIT
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
                     or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"])):
                 raise ValueError("invalid action receipt file")
-            raw = stream.read(_LIMIT + 1)
+            raw = stream.read(limit + 1)
         backup_commit._expect(DATA_DIR, data_identity)
         backup_commit._expect(directory, parent)
         # Writers replace receipts atomically. An opened previous checkpoint remains valid.
-        if len(raw) > _LIMIT:
+        if len(raw) > limit:
             raise ValueError("action receipt exceeds limit")
     row = json.loads(raw, object_pairs_hook=_unique)
     if not isinstance(row, dict) or row.get("request_id") != request_id:
@@ -174,6 +175,55 @@ def _proxy(row, intent_key):
             "results": [{"target_id": target, "status": "succeeded" if complete else "unknown"}]}
 
 
+def _proxy_check(row, intent_key):
+    from .proxy_checks import ERRORS, validate_check_receipt, valid_id
+    validate_check_receipt(row["request_id"], row, intent_key)
+    items = row.get("items")
+    retry = row.get("retry_of")
+    if (not isinstance(row.get("intent"), str) or not re.fullmatch(r"[a-f0-9]{64}", row["intent"])
+            or row.get("error_code") not in ("", "start_failed", "interrupted")
+            or not isinstance(retry, str) or retry == row["request_id"]
+            or retry and not valid_id(retry.removeprefix("legacy-"))
+            or not isinstance(items, list) or not 1 <= len(items) <= 5):
+        raise ValueError("invalid proxy check checkpoint")
+    public = []
+    for index, item in enumerate(items, 1):
+        if (not isinstance(item, dict) or item.get("mode") not in ("http", "github_ping", "github_raw", "github_git")
+                or item.get("status") not in ("pending", "running", "succeeded", "failed", "unknown")
+                or item.get("error_code") not in ERRORS
+                or any(key not in item for key in ("reachable", "http_success", "status_code", "elapsed_ms"))
+                or any(item[key] is not None and type(item[key]) is not bool for key in ("reachable", "http_success"))
+                or item["status_code"] is not None and (type(item["status_code"]) is not int or not 100 <= item["status_code"] <= 599)
+                or item["elapsed_ms"] is not None and (type(item["elapsed_ms"]) is not int or not 0 <= item["elapsed_ms"] <= 86400000)
+                or item["status_code"] is not None and (
+                    item["mode"] == "github_git" or item["reachable"] is not True
+                    or item["http_success"] is not (200 <= item["status_code"] < 300))
+                or item["status_code"] is None and item["http_success"] is not None
+                or item["status"] in ("pending", "running") and (
+                    item["error_code"] != "" or any(item[key] is not None
+                        for key in ("reachable", "http_success", "status_code", "elapsed_ms")))
+                or item["status"] == "succeeded" and (item["reachable"] is not True or item["error_code"] != "")
+                or item["status"] == "failed" and (type(item["reachable"]) is not bool or not item["error_code"])
+                or item["status"] in ("succeeded", "failed") and type(item["elapsed_ms"]) is not int):
+            raise ValueError("invalid proxy check observation")
+        public.append({"index": index, **{key: item[key] for key in
+            ("mode", "reachable", "http_success", "status_code", "elapsed_ms", "error_code")},
+            "status": item["status"] if item["status"] in ("succeeded", "failed") else "unknown"})
+    succeeded = sum(item["status"] == "succeeded" for item in public)
+    completed = sum(item["status"] in ("succeeded", "failed") for item in public)
+    terminal = row["status"] in ("succeeded", "partial", "failed")
+    start_failed = row["error_code"] == "start_failed"
+    if (start_failed and (row["status"] != "failed" or any(item["status"] != "pending" for item in items))
+            or terminal and not start_failed and (
+                completed != len(items) or row["error_code"] != ""
+                or row["status"] != ("succeeded" if succeeded == len(items) else "partial" if succeeded else "failed"))):
+        raise ValueError("contradictory proxy check checkpoint")
+    return {"state": "recorded" if terminal else "unknown", "check_kind": row["kind"],
+            "source": row["source"], "status": row["status"] if terminal else "unknown",
+            "error_code": row["error_code"], "retry_of": retry,
+            "completed": completed, "total": len(items), "items": public}
+
+
 def get_receipt(kind, request_id, *, intent_key=None):
     if kind not in _DIRECTORIES or not re.fullmatch(r"[a-f0-9]{32}", request_id):
         raise ActionReceiptError("invalid_action_request", 400)
@@ -182,6 +232,7 @@ def get_receipt(kind, request_id, *, intent_key=None):
         body = (_task(row) if kind == "task" else _global_env(row) if kind == "global_env"
                 else _config(kind, row) if kind in ("config_save", "config_apply")
                 else _proxy(row, intent_key) if kind == "proxy_config"
+                else _proxy_check(row, intent_key) if kind == "proxy_check"
                 else _collection(kind, row))
         return {"request_id": request_id, "kind": kind, **body}
     except ActionReceiptError:
