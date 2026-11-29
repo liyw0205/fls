@@ -53,6 +53,11 @@ def api_task_receipt(request_id):
     return _action_receipt("task", request_id)
 
 
+@bp.get("/api/env/action-requests/<request_id>")
+def api_global_env_receipt(request_id):
+    return _action_receipt("global_env", request_id)
+
+
 @bp.get("/api/collection/requests/save/<request_id>")
 def api_collection_save_receipt(request_id):
     return _action_receipt("collection_save", request_id)

@@ -12,7 +12,7 @@ from .receipt_io import open_receipt
 from .task_bulk import BULK_ACTIONS
 
 _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_save_requests",
-                "collection_delete": "collection_delete_requests"}
+                "collection_delete": "collection_delete_requests", "global_env": "global_env_requests"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -117,12 +117,31 @@ def _collection(kind, row):
                          "failed" if saved is False else "unknown"}]}
 
 
+def _global_env(row):
+    if (row.get("action") not in ("new", "edit", "delete", "replace", "import")
+            or row.get("state") not in ("prepared", "failed", "completed")
+            or row.get("scope") != ("all" if row["action"] in ("replace", "import") else "keys")
+            or not isinstance(row.get("keys"), list)
+            or any(not isinstance(key, str) for key in row["keys"])
+            or any(not isinstance(row.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", row[key])
+                   for key in ("before", "after", "input_version"))
+            or any(type(row.get(key)) is not int or row[key] < 0
+                   for key in ("changed_count", "skipped_count"))):
+        raise ValueError("invalid environment checkpoint")
+    complete = row["state"] == "completed"
+    return {"action": row["action"], "state": "recorded" if complete else "unknown",
+            "saved": True if complete else None, "results": [],
+            "changed_count": row["changed_count"] if complete else None,
+            "skipped_count": row["skipped_count"] if complete else None}
+
+
 def get_receipt(kind, request_id):
     if kind not in _DIRECTORIES or not re.fullmatch(r"[a-f0-9]{32}", request_id):
         raise ActionReceiptError("invalid_action_request", 400)
     try:
         row = _read(kind, request_id)
-        body = _task(row) if kind == "task" else _collection(kind, row)
+        body = (_task(row) if kind == "task" else _global_env(row) if kind == "global_env"
+                else _collection(kind, row))
         return {"request_id": request_id, "kind": kind, **body}
     except ActionReceiptError:
         raise
