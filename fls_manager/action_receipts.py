@@ -13,7 +13,8 @@ from .task_bulk import BULK_ACTIONS
 
 _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_save_requests",
                 "collection_delete": "collection_delete_requests", "global_env": "global_env_requests",
-                "config_save": "config_requests", "config_apply": "config_requests"}
+                "config_save": "config_requests", "config_apply": "config_requests",
+                "proxy_config": "proxy_requests"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -161,13 +162,26 @@ def _config(kind, row):
             "apply_status": applied, "reauth_required": row["reauth_required"], "results": []}
 
 
-def get_receipt(kind, request_id):
+def _proxy(row, intent_key):
+    from .proxy_actions import validate_proxy_receipt
+    if row.get("intent_kind") != "hmac-sha256-v1":
+        raise ValueError("native proxy checkpoint required")
+    validate_proxy_receipt(row["request_id"], row, intent_key=intent_key)
+    action, _, target = row["scope"].partition(":")
+    complete = row["state"] == "completed"
+    return {"action": action, "state": "recorded" if complete else "unknown",
+            "saved": True if complete else None,
+            "results": [{"target_id": target, "status": "succeeded" if complete else "unknown"}]}
+
+
+def get_receipt(kind, request_id, *, intent_key=None):
     if kind not in _DIRECTORIES or not re.fullmatch(r"[a-f0-9]{32}", request_id):
         raise ActionReceiptError("invalid_action_request", 400)
     try:
         row = _read(kind, request_id)
         body = (_task(row) if kind == "task" else _global_env(row) if kind == "global_env"
                 else _config(kind, row) if kind in ("config_save", "config_apply")
+                else _proxy(row, intent_key) if kind == "proxy_config"
                 else _collection(kind, row))
         return {"request_id": request_id, "kind": kind, **body}
     except ActionReceiptError:

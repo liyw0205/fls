@@ -46,3 +46,20 @@ Configuration receipts use their existing stricter 8192-byte limit and HMAC
 verification, with duplicate-field, file identity, hardlink and reparse checks.
 The original task-bound GET and POST contracts remain available. Missing and
 corrupt evidence are preserved and never reconstructed from current files.
+
+## Proxy Configuration Checkpoints
+
+Since develop `20261129.12`, `GET /api/proxy/action-requests/<request_id>`
+returns kind `proxy_config`, action `new`/`edit`/`toggle`/`delete` and exactly
+one target ID/status. A completed checkpoint is recorded/saved=true/succeeded;
+prepared and failed checkpoints remain unknown/saved=null/unknown, even when
+the current proxy happens to match. No current proxy or task references are
+read, no probe or mutation is started, and no record is rewritten.
+
+The shared bounded reader enforces the same 1 MiB/duplicate/link/identity
+guards. Native HMAC validation, input version, scope and deterministic new
+target checks are retained through the existing shared proxy validator.
+Unsigned legacy Web receipts are unavailable (503) here and continue to work
+through the unchanged legacy endpoint. The DTO exposes no address, name,
+credentials, fingerprint, version, signature or exception text. Historical
+success does not establish whether the proxy currently exists or matches.

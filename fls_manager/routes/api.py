@@ -2,7 +2,7 @@ import json
 import os
 import threading
 
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request
 
 from ..data_access import PanelStorageBusy
 from ..models import (
@@ -39,7 +39,7 @@ def _action_receipt(kind, request_id):
     try:
         if request.args:
             raise ActionReceiptError("invalid_action_request", 400)
-        body, status = {"ok": True, "receipt": get_receipt(kind, request_id)}, 200
+        body, status = {"ok": True, "receipt": get_receipt(kind, request_id, intent_key=current_app.secret_key)}, 200
     except ActionReceiptError as exc:
         body, status = {"ok": False, "error_code": exc.code}, exc.status
     response = jsonify(body)
@@ -61,6 +61,11 @@ def api_global_env_receipt(request_id):
 @bp.get("/api/config/action-requests/<kind>/<request_id>")
 def api_config_receipt(kind, request_id):
     return _action_receipt("config_" + kind, request_id)
+
+
+@bp.get("/api/proxy/action-requests/<request_id>")
+def api_proxy_receipt(request_id):
+    return _action_receipt("proxy_config", request_id)
 
 
 @bp.get("/api/collection/requests/save/<request_id>")

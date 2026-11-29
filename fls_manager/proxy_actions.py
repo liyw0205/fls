@@ -39,6 +39,10 @@ def read_proxy_receipt(request_id, *, intent_key=None):
         return None
     except (ValueError, UnicodeError) as exc:
         raise RuntimeError("代理操作记录损坏") from exc
+    return validate_proxy_receipt(request_id, record, intent_key=intent_key)
+
+
+def validate_proxy_receipt(request_id, record, *, intent_key=None):
     if (not isinstance(record, dict) or record.get("request_id") != request_id
         or record.get("state") not in ("prepared", "failed", "completed")
         or any(not isinstance(record.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", record[key])
