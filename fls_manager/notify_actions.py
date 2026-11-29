@@ -25,7 +25,7 @@ def notification_config(*, allow_legacy=False):
         for item in items) or len({item["id"] for item in items if item.get("id")}) != sum(bool(item.get("id")) for item in items)
         or not isinstance(defaults, list) or any(not isinstance(value, str) for value in defaults)):
         raise RuntimeError("通知配置或默认选择损坏，未覆盖原文件")
-    return normalize_config_data(raw)
+    return normalize_config_data(dict(raw, notify_items=items, notify_default_ids=defaults))
 
 
 def notification_snapshot():

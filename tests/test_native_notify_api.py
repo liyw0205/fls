@@ -86,6 +86,41 @@ class NativeNotifyApiTests(unittest.TestCase):
             self.assertTrue(detail["configured"]["WEBHOOK_URL"])
             self.assertEqual(detail["values"]["WEBHOOK_METHOD"], "POST")
 
+    def test_unconfigured_native_reads_are_empty_without_writes(self):
+        for settings in ({}, {"notify_items": []}, {"notify_default_ids": []}):
+            with self.subTest(settings=settings), isolated_app() as (app, _):
+                from fls_manager.config import save_config
+                from fls_manager.paths import CONFIG_FILE
+                save_config(settings)
+                before = CONFIG_FILE.read_bytes()
+                client = app.test_client()
+                with patch("fls_manager.config.save_config", side_effect=AssertionError("GET must not save")), \
+                        patch("fls_manager.notify.send_one", side_effect=AssertionError("GET must not send")):
+                    listing = self.get(client)
+                    self.assertEqual(listing.status_code, 200, listing.json)
+                    self.assertEqual(listing.json["items"], [])
+                    self.assertEqual(listing.json["total"], 0)
+                    defaults = self.get(client, "/defaults")
+                    self.assertEqual(defaults.status_code, 200, defaults.json)
+                    self.assertEqual(defaults.json["default_ids"], [])
+                    self.assertRegex(defaults.json["version"], r"^[a-f0-9]{64}$")
+                    self.assertEqual(CONFIG_FILE.read_bytes(), before)
+
+    def test_first_native_channel_without_web_initialization(self):
+        with isolated_app() as (app, _):
+            client = app.test_client()
+            with patch("fls_manager.notify.send_one", side_effect=AssertionError("Save must not send")):
+                created = self.post(client, self.data("new"))
+                self.assertEqual(created.status_code, 200, created.json)
+                self.assertTrue(created.json["saved"])
+                listing = self.get(client)
+                self.assertEqual(listing.status_code, 200, listing.json)
+                self.assertEqual(listing.json["items"][0]["id"], created.json["item_id"])
+                self.assertFalse(listing.json["items"][0]["default"])
+                detail = self.get(client, "/" + created.json["item_id"])
+                self.assertEqual(detail.status_code, 200, detail.json)
+                self.assertEqual(self.get(client, "/defaults").json["default_ids"], [])
+
     def test_create_all_channels_and_save_never_sends(self):
         with isolated_app() as (app, _):
             from fls_manager.notify import NOTIFY_CHANNELS
