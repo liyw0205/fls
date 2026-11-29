@@ -14,7 +14,8 @@ from .task_bulk import BULK_ACTIONS
 _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_save_requests",
                 "collection_delete": "collection_delete_requests", "global_env": "global_env_requests",
                 "config_save": "config_requests", "config_apply": "config_requests",
-                "proxy_config": "proxy_requests", "proxy_check": "proxy_checks"}
+                "proxy_config": "proxy_requests", "proxy_check": "proxy_checks",
+                "notify_config": "notify_requests"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -175,6 +176,17 @@ def _proxy(row, intent_key):
             "results": [{"target_id": target, "status": "succeeded" if complete else "unknown"}]}
 
 
+def _notify_config(row, intent_key):
+    from .notify_native import validate_notify_receipt
+    validate_notify_receipt(row["request_id"], row, intent_key)
+    action, _, target = row["scope"].partition(":")
+    complete = row["state"] == "completed"
+    return {"action": action, "state": "recorded" if complete else "unknown",
+            "saved": True if complete else None,
+            "results": [] if action == "default" else
+                [{"target_id": target, "status": "succeeded" if complete else "unknown"}]}
+
+
 def _proxy_check(row, intent_key):
     from .proxy_checks import ERRORS, validate_check_receipt, valid_id
     validate_check_receipt(row["request_id"], row, intent_key)
@@ -233,6 +245,7 @@ def get_receipt(kind, request_id, *, intent_key=None):
                 else _config(kind, row) if kind in ("config_save", "config_apply")
                 else _proxy(row, intent_key) if kind == "proxy_config"
                 else _proxy_check(row, intent_key) if kind == "proxy_check"
+                else _notify_config(row, intent_key) if kind == "notify_config"
                 else _collection(kind, row))
         return {"request_id": request_id, "kind": kind, **body}
     except ActionReceiptError:

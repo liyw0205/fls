@@ -155,6 +155,12 @@ def read_receipt(request_id, key):
         record = json.loads((DATA_DIR / "notify_requests" / (request_id + ".json")).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    return validate_notify_receipt(request_id, record, key)
+
+
+def validate_notify_receipt(request_id, record, key):
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise ValueError("提交标识无效")
     if (not isinstance(record, dict) or record.get("request_id") != request_id
         or record.get("intent_kind") != "hmac-sha256-v1"
         or record.get("state") not in ("prepared", "failed", "completed")
