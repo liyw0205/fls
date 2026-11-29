@@ -12,7 +12,8 @@ from .receipt_io import open_receipt
 from .task_bulk import BULK_ACTIONS
 
 _DIRECTORIES = {"task": "task_bulk_requests", "collection_save": "collection_save_requests",
-                "collection_delete": "collection_delete_requests", "global_env": "global_env_requests"}
+                "collection_delete": "collection_delete_requests", "global_env": "global_env_requests",
+                "config_save": "config_requests", "config_apply": "config_requests"}
 _STATUSES = {"not_attempted", "unknown", "succeeded", "skipped", "failed"}
 _LIMIT = 1024 * 1024
 
@@ -135,12 +136,38 @@ def _global_env(row):
             "skipped_count": row["skipped_count"] if complete else None}
 
 
+def _config(kind, row):
+    def revision(value):
+        return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+
+    if (row.get("kind") != kind.removeprefix("config_")
+            or row.get("state") not in ("prepared", "completed", "failed", "unknown")
+            or not {"saved", "apply_status"}.issubset(row)
+            or row["saved"] is not None and type(row["saved"]) is not bool
+            or row["apply_status"] not in ("pending", "succeeded", "failed", "unknown", None)
+            or type(row.get("reauth_required")) is not bool
+            or any(not revision(row.get(key)) for key in ("fingerprint", "input_revision"))
+            or row.get("saved_revision") != "" and not revision(row.get("saved_revision"))
+            or row["saved"] is True and not revision(row.get("saved_revision"))
+            or row["state"] == "completed" and row["saved"] is not True
+            or row["apply_status"] in ("succeeded", "failed") and row["state"] != "completed"
+            or kind == "config_save" and not revision(row.get("target_revision"))
+            or kind == "config_apply" and (row["saved"] is not True or row["reauth_required"]
+                                           or row["saved_revision"] != row["input_revision"])):
+        raise ValueError("invalid config checkpoint")
+    saved = True if row["state"] == "completed" or kind == "config_apply" else None
+    applied = row["apply_status"] if row["state"] == "completed" and row["apply_status"] in ("succeeded", "failed") else "unknown"
+    return {"state": "recorded" if applied != "unknown" else "unknown", "saved": saved,
+            "apply_status": applied, "reauth_required": row["reauth_required"], "results": []}
+
+
 def get_receipt(kind, request_id):
     if kind not in _DIRECTORIES or not re.fullmatch(r"[a-f0-9]{32}", request_id):
         raise ActionReceiptError("invalid_action_request", 400)
     try:
         row = _read(kind, request_id)
         body = (_task(row) if kind == "task" else _global_env(row) if kind == "global_env"
+                else _config(kind, row) if kind in ("config_save", "config_apply")
                 else _collection(kind, row))
         return {"request_id": request_id, "kind": kind, **body}
     except ActionReceiptError:

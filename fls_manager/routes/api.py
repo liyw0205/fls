@@ -58,6 +58,11 @@ def api_global_env_receipt(request_id):
     return _action_receipt("global_env", request_id)
 
 
+@bp.get("/api/config/action-requests/<kind>/<request_id>")
+def api_config_receipt(kind, request_id):
+    return _action_receipt("config_" + kind, request_id)
+
+
 @bp.get("/api/collection/requests/save/<request_id>")
 def api_collection_save_receipt(request_id):
     return _action_receipt("collection_save", request_id)
