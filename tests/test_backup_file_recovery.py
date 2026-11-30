@@ -1,5 +1,6 @@
 import os
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 from werkzeug.datastructures import MultiDict
@@ -71,28 +72,30 @@ class BackupFileRecoveryTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"original archive")
 
     def test_delete_faults_match_actual_file_and_allow_safe_retry(self):
-        for mode in ("before", "after", "replacement", "unknown"):
-            with self.subTest(mode=mode), isolated_app() as (app, _):
+        for mode, portable in product(("before", "after", "replacement", "unknown"), (False, True)):
+            with self.subTest(mode=mode, portable=portable), isolated_app() as (app, _):
                 from fls_manager.routes.backup import _common as backup
                 target, values = self.seed()
-                unlink, stat = backup.os.unlink, backup.os.stat
+                unlink, stat = backup.backup_entry_unlink, backup.backup_entry_stat
                 failed = False
 
-                def fail_unlink(name, **kwargs):
+                def fail_unlink(directory, filename):
                     nonlocal failed
                     if mode in ("after", "replacement"):
-                        unlink(name, **kwargs)
+                        unlink(directory, filename)
                     if mode == "replacement":
                         target.write_bytes(b"later replacement")
                     failed = True
                     raise PermissionError("fixture delete fault")
 
-                def confirm(name, *args, **kwargs):
-                    if mode == "unknown" and failed and name == values["filename"]:
+                def confirm(directory, filename):
+                    if mode == "unknown" and failed and filename == values["filename"]:
                         raise PermissionError("fixture status unavailable")
-                    return stat(name, *args, **kwargs)
+                    return stat(directory, filename)
 
-                with patch.object(backup.os, "unlink", side_effect=fail_unlink), patch.object(backup.os, "stat", side_effect=confirm):
+                with patch.object(backup, "BACKUP_DIRECTORY_FD_SUPPORTED", False if portable else backup.BACKUP_DIRECTORY_FD_SUPPORTED), \
+                        patch.object(backup, "backup_entry_unlink", side_effect=fail_unlink), \
+                        patch.object(backup, "backup_entry_stat", side_effect=confirm):
                     response = self.post(app.test_client(), values)
                 self.assertEqual(response.status_code, {"before": 500, "after": 200, "replacement": 503, "unknown": 503}[mode])
                 self.assertIs(response.json["deleted"], {"before": False, "after": True, "replacement": None, "unknown": None}[mode])
@@ -109,9 +112,12 @@ class BackupFileRecoveryTests(unittest.TestCase):
             outside = base / "outside.tar.gz"
             outside.write_bytes(b"outside archive")
             (directory / "linked.tar.gz").symlink_to(outside)
-            os.mkfifo(directory / "pipe.tar.gz")
             client = app.test_client()
-            for filename in ("linked.tar.gz", "pipe.tar.gz"):
+            filenames = ["linked.tar.gz"]
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(directory / "pipe.tar.gz")
+                filenames.append("pipe.tar.gz")
+            for filename in filenames:
                 with self.subTest(filename=filename):
                     self.assertEqual(client.get("/backup/download/" + filename, headers={"X-Token": TOKEN}).status_code, 404)
                     self.assertEqual(self.post(client, {"filename": filename, "version": "a" * 64}).status_code, 400)
@@ -126,14 +132,25 @@ class BackupFileRecoveryTests(unittest.TestCase):
     def test_download_retains_open_file_when_path_changes(self):
         with isolated_app() as (app, base):
             from fls_manager.routes.backup import restore
-            target, _ = self.seed('quoted\'"<archive>.tar.gz')
+            target, _ = self.seed("quoted'archive.tar.gz" if os.name == "nt" else 'quoted\'"<archive>.tar.gz')
             outside = base / "outside.tar.gz"
             outside.write_bytes(b"private outside data")
             send = restore.send_file
 
+            path_change = []
+
             def replace_after_open(source, **kwargs):
-                target.unlink()
-                target.symlink_to(outside)
+                try:
+                    target.unlink()
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
+                    # Windows denies deletion while this archive handle is open.
+                    path_change.append("blocked_by_open_handle")
+                    self.assertEqual(target.read_bytes(), b"original archive")
+                else:
+                    target.symlink_to(outside)
+                    path_change.append("replaced")
                 return send(source, **kwargs)
 
             with patch.object(restore, "send_file", side_effect=replace_after_open):
@@ -141,7 +158,12 @@ class BackupFileRecoveryTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data, b"original archive")
             self.assertEqual(response.content_length, len(response.data))
+            self.assertEqual(path_change, ["blocked_by_open_handle" if os.name == "nt" else "replaced"])
+            self.assertEqual(outside.read_bytes(), b"private outside data")
             response.close()
+            if os.name == "nt":
+                target.unlink()
+                self.assertFalse(target.exists())
 
     def test_auth_csrf_methods_and_html_recovery(self):
         with isolated_app() as (app, _):

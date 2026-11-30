@@ -101,6 +101,21 @@ jobs:
           tests/test_script_workspace_lease.py
           tests/test_native_action_receipts.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
+  backup_originals:
+    name: ${{ matrix.os }} backup original results
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install Flask 'APScheduler<4' requests PySocks tzdata qrcode pytest pytest-subtests
       - name: Verify backup originals, direct cancellation and real archive compatibility
         env:
           PYTHONPATH: .
