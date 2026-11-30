@@ -48,7 +48,9 @@ def _metadata(info):
         raise ScriptDirectoryDeleteError("unsafe_entry")
     # Windows Python 3.12 stat uses birthtime for ctime, but fstat uses ChangeTime.
     created_or_changed = getattr(info, "st_birthtime_ns", info.st_ctime_ns) if os.name == "nt" else info.st_ctime_ns
-    return [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_mode,
+    # Path stat infers execute bits from .exe/.bat/.cmd/.com; fstat has no filename.
+    mode = info.st_mode & ~0o111 if os.name == "nt" and stat.S_ISREG(info.st_mode) else info.st_mode
+    return [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), mode,
             info.st_size, info.st_mtime_ns, created_or_changed]
 
 

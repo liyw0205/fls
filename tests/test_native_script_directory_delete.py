@@ -40,6 +40,37 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
             with patch.object(service.os, "name", "nt"):
                 self.assertNotEqual(service._metadata(replacement), by_path)
 
+    def test_windows_filename_inferred_execute_bits_are_not_object_permission_changes(self):
+        with isolated_app() as (_app, _root):
+            from fls_manager import script_directory_delete as service
+
+            common = dict(st_dev=7, st_ino=11, st_size=3, st_mtime_ns=20,
+                          st_birthtime_ns=10, st_ctime_ns=10)
+            path_info = SimpleNamespace(**common, st_mode=0o100777)
+            fd_info = SimpleNamespace(**common, st_mode=0o100666)
+            readonly = SimpleNamespace(**common, st_mode=0o100444)
+            with patch.object(service.os, "name", "nt"):
+                self.assertEqual(service._metadata(path_info), service._metadata(fd_info))
+                self.assertNotEqual(service._metadata(readonly), service._metadata(fd_info))
+
+    @unittest.skipUnless(os.name == "nt", "Windows filename inferred permissions")
+    def test_windows_executable_extensions_and_readonly_files_preview_without_false_conflicts(self):
+        with isolated_app() as (app, root):
+            target = root / "scripts/private"
+            target.mkdir()
+            for suffix in (".exe", ".bat", ".cmd", ".com"):
+                (target / ("file" + suffix)).write_bytes(b"x")
+            readonly = target / "readonly.cmd"
+            readonly.write_bytes(b"y")
+            readonly.chmod(0o444)
+            try:
+                response = self.preview(app)
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json["preview"]["file_count"], 5)
+                self.assertEqual(self.preview(app).json, response.json)
+            finally:
+                readonly.chmod(0o666)
+
     def test_authenticated_complete_scope_is_bounded_and_does_not_expose_private_data(self):
         with isolated_app() as (app, root):
             from fls_manager.models import save_tasks
