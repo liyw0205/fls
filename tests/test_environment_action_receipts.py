@@ -15,7 +15,7 @@ class EnvironmentActionReceiptTests(unittest.TestCase):
     endpoint = "/api/deps/action-requests/" + request_id
     headers = {"X-Token": TOKEN}
 
-    def test_missing_query_is_authenticated_readonly_and_does_not_advertise_incomplete_support(self):
+    def test_missing_query_is_authenticated_readonly_and_does_not_create_records(self):
         with isolated_app() as (app, root):
             client = app.test_client()
             self.assertEqual(client.get(self.endpoint).status_code, 401)
@@ -25,7 +25,52 @@ class EnvironmentActionReceiptTests(unittest.TestCase):
             self.assertEqual(response.headers.get("Cache-Control"), "no-store")
             self.assertFalse((root / ".environment_requests").exists())
             self.assertFalse((root / ".environment_requests.lock").exists())
-            self.assertEqual(client.get("/api/deps/action-capabilities", headers=self.headers).status_code, 404)
+
+    def test_capabilities_report_six_actions_without_reading_jobs_or_preparing_records(self):
+        with isolated_app() as (app, root):
+            from fls_manager import environment_actions as actions
+            from fls_manager.routes import deps
+
+            client = app.test_client()
+            path = "/api/deps/action-capabilities"
+            self.assertEqual(client.get(path).status_code, 401)
+            with patch.object(actions, "prepare", side_effect=AssertionError("capability prepared record")), \
+                    patch.object(actions, "original_result", side_effect=AssertionError("capability read receipt")), \
+                    patch.object(deps, "get_install_job", side_effect=AssertionError("capability read history")), \
+                    patch.object(deps, "deps_install_result", side_effect=AssertionError("capability polled process")), \
+                    patch.object(deps, "pip_cmd", side_effect=AssertionError("capability ran package command")):
+                response = client.get(path, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json, {"ok": True, "capabilities": {
+                "version": 1, "original_results": True,
+                "actions": ["install", "uninstall", "runtime", "cancel", "retry", "confirm_stopped"],
+                "max_records": 4096, "max_record_bytes": 16384, "automatic_expiry": False}})
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            invalid = client.get(path + "?refresh=true", headers=self.headers)
+            self.assertEqual(invalid.status_code, 400)
+            self.assertEqual(invalid.json, {"ok": False, "code": "invalid_environment_query"})
+            self.assertEqual(invalid.headers.get("Cache-Control"), "no-store")
+            mismatch = client.get(path, headers={**self.headers, "X-FLS-Installation": "f" * 32})
+            self.assertEqual(mismatch.status_code, 409, mismatch.json)
+            self.assertEqual(mismatch.json["error_code"], "installation_changed")
+            self.assertFalse((root / ".environment_requests").exists())
+            self.assertFalse((root / ".environment_requests.lock").exists())
+
+    def test_capabilities_respect_restore_exclusion_without_creating_records(self):
+        with isolated_app() as (app, root):
+            from fls_manager.backup_lease import release_process_lease, try_process_lease
+
+            lease = try_process_lease(root / ".backup_native_restore.lock")
+            self.assertIsNotNone(lease)
+            try:
+                response = app.test_client().get("/api/deps/action-capabilities", headers=self.headers)
+                self.assertEqual(response.status_code, 503, response.json)
+                self.assertEqual(response.json["code"], "panel_storage_busy")
+                self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            finally:
+                release_process_lease(lease)
+            self.assertFalse((root / ".environment_requests").exists())
+            self.assertFalse((root / ".environment_requests.lock").exists())
 
     def test_all_six_actions_expose_only_original_evidence_and_no_input(self):
         cases = (("install", "succeeded", "exit_zero", 0),

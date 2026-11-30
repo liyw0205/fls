@@ -1099,6 +1099,23 @@ def _installed_packages():
     return packages
 
 
+@bp.get("/api/deps/action-capabilities")
+@directory_job_operation
+def api_deps_action_capabilities():
+    from ..environment_actions import ACTIONS, MAX_RECORD_BYTES, MAX_RECORDS
+
+    if request.args:
+        payload, status = {"ok": False, "code": "invalid_environment_query"}, 400
+    else:
+        payload, status = {"ok": True, "capabilities": {
+            "version": 1, "original_results": True, "actions": list(ACTIONS),
+            "max_records": MAX_RECORDS, "max_record_bytes": MAX_RECORD_BYTES,
+            "automatic_expiry": False}}, 200
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
 @bp.get("/api/deps/action-requests/<request_id>")
 @directory_job_operation
 def api_deps_action_result(request_id):
