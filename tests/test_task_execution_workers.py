@@ -17,16 +17,29 @@ from tests.test_backup_dependency_process import process_exited
 
 
 WORKER = r'''
-import json, os, sys, threading
+import faulthandler, gc, json, os, sys, threading
 from fls_manager.app import create_app
 from fls_manager import task_runner, scheduler
+from fls_manager.task_execution_coordination import IDENTITIES, TaskExecution
 app = create_app()
 client = app.test_client()
 headers = {'X-Token':os.environ['FLS_TOKEN']}
 for line in sys.stdin:
     command = json.loads(line)
     if command['method'] == 'quit':break
-    if command['method'] == 'cron':
+    if command['method'] == 'diagnostics':
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        result = [200, {
+            'threads': [worker.name for worker in threading.enumerate()],
+            'owners': list(IDENTITIES.owners),
+            'executions': [
+                {'task_id': execution.task_id, 'history_id': execution.history_id,
+                 'references': execution.references, 'terminal': execution.terminal,
+                 'failed': execution.failed}
+                for execution in gc.get_objects() if isinstance(execution, TaskExecution)
+            ],
+        }]
+    elif command['method'] == 'cron':
         scheduler.scheduler_run_once('a')
         result = [True, 'scheduler callback completed']
     else:
@@ -87,6 +100,11 @@ class TaskExecutionWorkerTests(unittest.TestCase):
             except BaseException:
                 # Preserve the failing state before teardown stops tasks and removes fixtures.
                 diagnostics = {'pid': proc.pid, 'returncode': proc.poll(), 'stdout': list(output)}
+                if proc.poll() is None:
+                    try:
+                        diagnostics['worker_state'] = rpc('diagnostics')
+                    except (AssertionError, OSError) as exc:
+                        diagnostics['worker_state_error'] = repr(exc)
                 errors.seek(0)
                 diagnostics['stderr'] = errors.read(8192).decode('utf-8', errors='replace')
                 errors.seek(0, os.SEEK_END)
@@ -141,6 +159,18 @@ class TaskExecutionWorkerTests(unittest.TestCase):
         models.save_tasks([sample_task('a', command='task run.py',
                           retry={'attempts': 1 if retry else 0, 'interval_seconds': 5},
                           random_delay={'mode': 'custom' if delay else 'none', 'seconds': delay})])
+
+    def test_worker_diagnostics_preserves_idle_state_and_does_not_start_a_task(self):
+        with isolated_app() as (_, base):
+            self.seed(base)
+            with self.worker(base) as (_, rpc):
+                status, result = rpc('diagnostics')
+                self.assertEqual(status, 200)
+                self.assertIn('MainThread', result['threads'])
+                self.assertEqual(result['owners'], [])
+                self.assertEqual(result['executions'], [])
+                self.assertFalse((base / 'executions').exists())
+                self.assertFalse(rpc('get', '/api/task/a')[1]['runtime']['running'])
 
     def executions(self, base):
         return [path.read_text(encoding='utf-8')
