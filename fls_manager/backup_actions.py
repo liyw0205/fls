@@ -23,8 +23,10 @@ MAX_RECORDS = 4096
 MAX_RECORD_BYTES = 16 * 1024
 ACTIONS = ("create", "delete", "cancel")
 PREFLIGHT_ACTIONS = ("upload", "cancel")
+RESTORE_ACTIONS = ("submit", "resolve", "recover_directories")
 _FIELDS = {"version", "request_id", "action", "intent", "state", "status", "job_id", "code"}
 _PREFLIGHT_FIELDS = (_FIELDS - {"job_id"}) | {"preflight_id"}
+_RESTORE_FIELDS = (_FIELDS - {"job_id"}) | {"restore_id"}
 _OUTCOMES = {
     "create": {("accepted", "backup_submitted"), ("rejected", "busy")},
     "delete": {("completed", "deleted"), ("failed", "not_deleted"),
@@ -34,6 +36,27 @@ _OUTCOMES = {
 _PREFLIGHT_OUTCOMES = {
     "upload": {("accepted", "preflight_submitted"), ("rejected", "capacity"), ("rejected", "busy")},
     "cancel": _OUTCOMES["cancel"],
+}
+_RESTORE_OUTCOMES = {
+    "submit": {("accepted", "restore_submitted"), ("failed", "restore_start_failed")} | {
+        ("rejected", code) for code in (
+            "restore_id_conflict", "restore_busy", "directory_recovery_required",
+            "dependency_cleanup_required", "preflight_not_found", "preflight_not_ready",
+            "preflight_expired", "preflight_identity_conflict", "dependency_file_missing",
+            "restore_history_full", "preflight_already_used", "restore_previous_unresolved",
+            "insufficient_restore_storage", "preflight_archive_changed", "live_restore_target_invalid",
+        )
+    },
+    "resolve": {("completed", "operator_confirmed_restored"), ("completed", "operator_confirmed_not_applied")} | {
+        ("rejected", code) for code in (
+            "restore_still_active", "directory_recovery_required", "restore_not_found", "restore_already_resolved",
+        )
+    },
+    "recover_directories": {("completed", code) for code in (
+        "directories_rolled_back", "directory_cleanup_restored", "directory_cleanup_not_applied",
+    )} | {("rejected", code) for code in (
+        "restore_still_active", "restore_not_found", "restore_identity_conflict",
+    )},
 }
 _LOCK = threading.Lock()
 
@@ -70,18 +93,24 @@ def _signature(value, key, domain):
 
 
 def _validate(row):
-    preflight = isinstance(row, dict) and type(row.get("version")) is int and row["version"] == 2
-    if (not isinstance(row, dict) or set(row) != (_PREFLIGHT_FIELDS if preflight else _FIELDS)
-            or type(row["version"]) is not int or row["version"] != (2 if preflight else 1)
-            or not valid_id(row["request_id"]) or row["action"] not in (PREFLIGHT_ACTIONS if preflight else ACTIONS)
+    version = row.get("version") if isinstance(row, dict) else None
+    if type(version) is not int or version not in (1, 2, 3):
+        raise ValueError("invalid backup action version")
+    fields, actions, outcomes = {
+        1: (_FIELDS, ACTIONS, _OUTCOMES),
+        2: (_PREFLIGHT_FIELDS, PREFLIGHT_ACTIONS, _PREFLIGHT_OUTCOMES),
+        3: (_RESTORE_FIELDS, RESTORE_ACTIONS, _RESTORE_OUTCOMES),
+    }[version]
+    if (set(row) != fields
+            or not valid_id(row["request_id"]) or row["action"] not in actions
             or not isinstance(row["intent"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["intent"])):
         raise ValueError("invalid backup action schema")
     action = row["action"]
-    if preflight:
-        target = row["preflight_id"]
-        if (not valid_id(target) or action == "upload" and target != row["request_id"]
-                or action == "cancel" and target == row["request_id"]):
-            raise ValueError("invalid preflight action binding")
+    if version in (2, 3):
+        target = row["preflight_id" if version == 2 else "restore_id"]
+        root_action = "upload" if version == 2 else "submit"
+        if (not valid_id(target) or (action == root_action) != (target == row["request_id"])):
+            raise ValueError("invalid backup action target binding")
     else:
         job_id = row["job_id"]
         if (action == "create" and job_id != row["request_id"]
@@ -91,11 +120,14 @@ def _validate(row):
     outcome = row["status"], row["code"]
     if row["state"] == "prepared" and outcome == ("unknown", "interrupted"):
         return
-    outcomes = _PREFLIGHT_OUTCOMES if preflight else _OUTCOMES
     if row["state"] == "finished" and (outcome in outcomes[action]
             or outcome == ("unknown", "legacy_result_unavailable")):
         return
     raise ValueError("contradictory backup action outcome")
+
+
+def _domain(version, purpose):
+    return {1: b"", 2: b"preflight-", 3: b"restore-"}[version] + purpose
 
 
 def _path(request_id):
@@ -142,7 +174,7 @@ def _read(request_id, key):
         raise ValueError("invalid backup receipt")
     signature = row.pop("signature", None)
     _validate(row)
-    domain = b"preflight-receipt" if row["version"] == 2 else b"receipt"
+    domain = _domain(row["version"], b"receipt")
     if (not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature)
             or not hmac.compare_digest(signature, _signature(row, key, domain))):
         raise ValueError("invalid backup receipt signature")
@@ -153,7 +185,7 @@ def _read(request_id, key):
 
 def _write(row, key):
     _validate(row)
-    domain = b"preflight-receipt" if row["version"] == 2 else b"receipt"
+    domain = _domain(row["version"], b"receipt")
     raw = _encoded({**row, "signature": _signature(row, key, domain)})
     if len(raw) > MAX_RECORD_BYTES:
         raise ValueError("oversized backup receipt")
@@ -207,9 +239,9 @@ def _locked():
 
 
 def public_receipt(row):
-    preflight = row["version"] == 2
-    target = "preflight_id" if preflight else "job_id"
-    return {"request_id": row["request_id"], "kind": "backup_preflight" if preflight else "backup", "action": row["action"],
+    kind, target = {1: ("backup", "job_id"), 2: ("backup_preflight", "preflight_id"),
+                    3: ("backup_restore", "restore_id")}[row["version"]]
+    return {"request_id": row["request_id"], "kind": kind, "action": row["action"],
             "state": "unknown" if row["state"] == "prepared" else "recorded",
             "status": row["status"], target: row[target], "code": row["code"]}
 
@@ -220,6 +252,10 @@ def original_result(request_id, key):
 
 def preflight_original_result(request_id, key):
     return _original_result(request_id, key, version=2)
+
+
+def restore_original_result(request_id, key):
+    return _original_result(request_id, key, version=3)
 
 
 def _original_result(request_id, key, *, version):
@@ -249,10 +285,17 @@ def prepare_preflight(request_id, action, data, key, *, preflight_id):
     return _prepare(request_id, action, data, key, version=2, target_name="preflight_id", target=preflight_id)
 
 
+def prepare_restore(request_id, action, data, key, *, restore_id):
+    if (action not in RESTORE_ACTIONS or not valid_id(restore_id)
+            or (action == "submit") != (request_id == restore_id)):
+        raise BackupActionError("invalid_restore_action", 400)
+    return _prepare(request_id, action, data, key, version=3, target_name="restore_id", target=restore_id)
+
+
 def _prepare(request_id, action, data, key, *, version, target_name, target):
     path = _path(request_id)
     with _locked():
-        domain = b"preflight-intent" if version == 2 else b"intent"
+        domain = _domain(version, b"intent")
         intent = _signature({"action": action, "input": data, target_name: target}, key, domain)
         try:
             row = _read(request_id, key)

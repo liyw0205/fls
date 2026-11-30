@@ -1902,10 +1902,77 @@ def _native_restore_response(record, status=200, *, replayed=False):
     return _response({"ok": True, "restore": _native_restore_payload(record), "replayed": replayed}, status)
 
 
+@bp.get(NATIVE_PREFIX + "/restore-action-requests/<request_id>")
+def api_backup_native_restore_original_result(request_id):
+    try:
+        if request.args:
+            raise backup_actions.BackupActionError("invalid_backup_query", 400)
+        return _response({"ok": True, "receipt": backup_actions.restore_original_result(request_id, current_app.secret_key)})
+    except backup_actions.BackupActionError as exc:
+        return _response({"ok": False, "code": exc.code}, exc.status)
+
+
+@bp.get(NATIVE_PREFIX + "/restore-action-capabilities")
+def api_backup_native_restore_action_capabilities():
+    if request.args:
+        return _response({"ok": False, "code": "invalid_backup_query"}, 400)
+    return _response({"ok": True, "capabilities": {
+        "version": 1, "original_results": True, "actions": list(backup_actions.RESTORE_ACTIONS),
+        "max_records": backup_actions.MAX_RECORDS, "max_record_bytes": backup_actions.MAX_RECORD_BYTES,
+        "automatic_expiry": False}})
+
+
+def _recorded_restore_action(action, restore_id, body):
+    context = None
+    try:
+        fields = {
+            "submit": {"request_id", "preflight_id", "archive_sha256", "restore_items", "restore_dependencies", "confirm_data_impact"},
+            "resolve": {"request_id", "outcome", "confirm"},
+            "recover_directories": {"request_id", "confirm"},
+        }[action] | {"record_result"}
+        if (set(body) != fields or body["record_result"] is not True or request.args
+                or not backup_actions.valid_id(request.headers.get("X-FLS-Installation"))
+                or not backup_actions.valid_id(body["request_id"])):
+            raise backup_actions.BackupActionError("invalid_restore_body", 400)
+        data = {key: value for key, value in body.items() if key != "record_result"}
+        context, created = backup_actions.prepare_restore(
+            body["request_id"], action, data, current_app.secret_key, restore_id=restore_id,
+        )
+        if not created:
+            return _preflight_action_response(context)
+        if action == "submit":
+            response = _create_native_restore(data, action_context=context)
+        elif action == "resolve":
+            response = _resolve_native_restore(restore_id, data, action_context=context)
+        else:
+            response = _recover_native_directories(restore_id, data, action_context=context)
+        payload = response.get_json()
+        # Signing failures must never enter an executor's cleanup or re-run its effect.
+        outcome = payload.get("action_outcome")
+        code = payload.get("code")
+        if action == "submit" and outcome == "restore_submitted":
+            backup_actions.finish(context, "accepted", outcome)
+        elif action != "submit" and outcome is not None:
+            backup_actions.finish(context, "completed", outcome)
+        elif code == "legacy_result_unavailable":
+            backup_actions.finish(context, "unknown", code)
+        elif action == "submit" and code == "restore_start_failed":
+            backup_actions.finish(context, "failed", code)
+        elif ("rejected", code) in backup_actions._RESTORE_OUTCOMES[action]:
+            backup_actions.finish(context, "rejected", code)
+        return _preflight_action_response(context, response.status_code)
+    except backup_actions.BackupActionError as exc:
+        return _preflight_action_response(context, exc.status, code=exc.code)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return _preflight_action_response(context, 503, code="restore_action_unknown")
+
+
 @bp.route(NATIVE_PREFIX + "/restores", methods=["POST"])
 def api_backup_native_create_restore():
     body, error = _json_body(
-        {"request_id", "preflight_id", "archive_sha256", "restore_items", "restore_dependencies", "confirm_data_impact"},
+        {"request_id", "preflight_id", "archive_sha256", "restore_items", "restore_dependencies", "confirm_data_impact", "record_result"},
         {"request_id", "preflight_id", "archive_sha256", "restore_items", "restore_dependencies", "confirm_data_impact"},
     )
     if error:
@@ -1926,19 +1993,35 @@ def api_backup_native_create_restore():
     items = [item for item in ("data", "scripts") if item in items]
     if "data" in items and body["confirm_data_impact"] is not True:
         return _error("data_impact_confirmation_required", "恢复配置数据必须明确确认可能改变面板访问配置", 400)
+    body = {**body, "restore_items": items}
+    if "record_result" in body:
+        return _recorded_restore_action("submit", request_id, body)
+    return _create_native_restore(body)
+
+
+def _create_native_restore(body, *, action_context=None):
+    request_id, preflight_id = body["request_id"], body["preflight_id"]
+    digest, items = body["archive_sha256"], body["restore_items"]
+    restore_dependencies = body["restore_dependencies"]
 
     restore_lease_fd = None
     try:
         with PREFLIGHT_LOCK, RESTORE_LOCK:
             if directory_evidence.read(backup.BASE_DIR, request_id) is not None:
+                if action_context is not None:
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 return _error("restore_id_archived", "该恢复请求已有独立维护回执，请查询原目录现场", 409)
             existing = _read_native_restore(request_id)
             if existing is not None:
                 if not _native_restore_identity_matches(existing, preflight_id, digest, items, restore_dependencies):
                     return _error("restore_id_conflict", "该恢复请求标识已绑定其他预检查或恢复范围", 409)
+                if action_context is not None:
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 active = _native_restore_payload(existing)["active"]
                 return _native_restore_response(existing, 202 if active else 200, replayed=True)
             if any(original_id == request_id for original_id, _ in dependency_evidence.ids(backup.BASE_DIR)):
+                if action_context is not None:
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 return _error("restore_id_archived", "该恢复标识已有独立依赖证据，请查询原现场", 409)
 
             restore_lease_fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
@@ -2062,6 +2145,8 @@ def api_backup_native_create_restore():
                     PREFLIGHT_RETAINED_FOR_RESTORE.discard(preflight_id)
                 backup.end_restore_activity()
             return _error("restore_start_failed", "恢复作业无法启动，目录未更改", 503)
+        if action_context is not None:
+            return _response({"ok": True, "action_outcome": "restore_submitted"}, 202)
         latest = _read_native_restore(request_id)
         return _native_restore_response(latest or record, 202 if latest and latest["state"] in ("accepted", "extracting", "staging", "committing") else 200)
     except ValueError as exc:
@@ -2464,11 +2549,19 @@ def api_backup_native_ack_restore_maintenance(event_id):
 def api_backup_native_resolve_restore(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "恢复请求标识无效", 400)
-    body, error = _json_body({"outcome", "confirm"}, {"outcome", "confirm"})
+    body, error = _json_body({"outcome", "confirm", "request_id", "record_result"}, {"outcome", "confirm"})
     if error:
         return error
     if body["outcome"] not in ("restored", "not_applied") or type(body["confirm"]) is not bool or not body["confirm"]:
         return _error("invalid_resolution", "必须明确确认已检查的恢复结果", 400)
+    if "record_result" in body:
+        return _recorded_restore_action("resolve", request_id, body)
+    if "request_id" in body:
+        return _error("invalid_restore_body", "恢复确认字段无效", 400)
+    return _resolve_native_restore(request_id, body)
+
+
+def _resolve_native_restore(request_id, body, *, action_context=None):
     process_lease_fd = None
     with RESTORE_LOCK:
         try:
@@ -2503,6 +2596,8 @@ def api_backup_native_resolve_restore(request_id):
             record["operator_resolution"] = body["outcome"]
             record["updated_at"] = int(time.time())
             _write_native_restore(record)
+            if action_context is not None:
+                return _response({"ok": True, "action_outcome": "operator_confirmed_" + body["outcome"]})
             return _native_restore_response(record)
         except Exception:
             return _error("restore_unavailable", "恢复结果确认未能持久保存，请查询原请求", 503)
@@ -2514,11 +2609,19 @@ def api_backup_native_resolve_restore(request_id):
 def api_backup_native_recover_directories(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "恢复请求标识无效", 400)
-    body, error = _json_body({"confirm"}, {"confirm"})
+    body, error = _json_body({"confirm", "request_id", "record_result"}, {"confirm"})
     if error:
         return error
     if body["confirm"] is not True:
         return _error("confirmation_required", "必须确认恢复原目录现场", 400)
+    if "record_result" in body:
+        return _recorded_restore_action("recover_directories", request_id, body)
+    if "request_id" in body:
+        return _error("invalid_restore_body", "目录恢复字段无效", 400)
+    return _recover_native_directories(request_id, body)
+
+
+def _recover_native_directories(request_id, body, *, action_context=None):
     from ... import models
     from ...native_sessions import NATIVE_SESSION_LOCK
     fd = None
@@ -2532,6 +2635,8 @@ def api_backup_native_recover_directories(request_id):
                 return _error("restore_not_found", "恢复请求不存在", 404)
             transaction = backup_commit.read(backup.BASE_DIR, request_id)
             if transaction is None:
+                if action_context is not None:
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 if current_app.config.get("RESTORE_STARTUP_RECONCILIATION_PENDING"):
                     from ...app import reconcile_startup_state
                     reconcile_startup_state(current_app)
@@ -2539,7 +2644,13 @@ def api_backup_native_recover_directories(request_id):
             if sorted(entry["target"] for entry in transaction["entries"]) != sorted(record["restore_items"]):
                 return _error("restore_identity_conflict", "目录现场与原恢复范围不一致", 409)
             with directory_access(exclusive=True, recovery=True), models.COLLECTION_MUTATION_LOCK, models.TASKS_MUTATION_LOCK, storage_transaction(), NATIVE_SESSION_LOCK:
+                if action_context is not None and backup_commit.read(backup.BASE_DIR, request_id) != transaction:
+                    raise RuntimeError("directory transaction changed before recovery")
                 outcome = backup_commit.recover(backup.BASE_DIR, request_id)
+                if action_context is not None and (
+                        outcome not in ("restored", "not_applied")
+                        or transaction["state"] == "prepared" and outcome != "not_applied"):
+                    raise RuntimeError("directory recovery did not establish a direct outcome")
                 restored = outcome == "restored"
                 record = _restore_record_update(
                     request_id, state="restored" if restored else "failed", live_state_unchanged=not restored,
@@ -2551,6 +2662,9 @@ def api_backup_native_recover_directories(request_id):
                 if current_app.config.get("RESTORE_STARTUP_RECONCILIATION_PENDING"):
                     from ...app import reconcile_startup_state
                     reconcile_startup_state(current_app)
+                if action_context is not None:
+                    code = "directories_rolled_back" if transaction["state"] == "prepared" else "directory_cleanup_" + outcome
+                    return _response({"ok": True, "action_outcome": code})
                 return _native_restore_response(record)
         except Exception:
             return _error("directory_recovery_unavailable", "目录现场尚未恢复完成；记录和副本保留，请查询原请求", 503)
