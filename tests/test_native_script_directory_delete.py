@@ -3,6 +3,7 @@ import os
 import subprocess
 import unittest
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.test_ui_route_components import TOKEN, isolated_app
@@ -23,6 +24,21 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
         (target / "one.py").write_bytes(b"one")
         (target / "nested/two.py").write_bytes(b"two!")
         return target
+
+    def test_windows_metadata_uses_birthtime_consistently_for_path_and_descriptor(self):
+        with isolated_app() as (_app, _root):
+            from fls_manager import script_directory_delete as service
+
+            common = dict(st_dev=7, st_ino=11, st_mode=0o100644, st_size=3,
+                          st_mtime_ns=20, st_birthtime_ns=10)
+            path_info = SimpleNamespace(**common, st_ctime_ns=10)
+            fd_info = SimpleNamespace(**common, st_ctime_ns=30)
+            with patch.object(service.os, "name", "nt"):
+                by_path, by_fd = service._metadata(path_info), service._metadata(fd_info)
+            self.assertEqual(by_path, by_fd)
+            replacement = SimpleNamespace(**{**common, "st_ino": 12}, st_ctime_ns=10)
+            with patch.object(service.os, "name", "nt"):
+                self.assertNotEqual(service._metadata(replacement), by_path)
 
     def test_authenticated_complete_scope_is_bounded_and_does_not_expose_private_data(self):
         with isolated_app() as (app, root):
