@@ -236,10 +236,15 @@ def _verify_terminal(base, row):
             _expect(target / name, identity)
 
 
-def assert_data_accessible(base, *, write=False):
+def assert_data_accessible(base, *, write=False, allow_pending_scripts=False):
+    if write and allow_pending_scripts:
+        raise ValueError('pending script access must be read-only')
     base = Path(base)
     for request_id in pending(base):
         row = read(base, request_id)
+        # Authentication data remains unchanged in a scripts-only transaction.
+        if row is not None and allow_pending_scripts and all(entry['target'] == 'scripts' for entry in row['entries']):
+            continue
         if row is None or row["state"] == "prepared" or write:
             raise RuntimeError("directory recovery must finish before accessing live data")
         _verify_terminal(base, row)

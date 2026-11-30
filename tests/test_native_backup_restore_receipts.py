@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -287,6 +288,134 @@ class NativeBackupRestoreReceiptTests(unittest.TestCase):
             self.assertEqual(response.status_code, 404, response.json)
             path = self.prefix + '/restore-action-requests/' + self.request_id
             self.assertEqual(client.get(path, headers={'X-FLS-Installation': 'f' * 32}).status_code, 409)
+
+    def prepare_script_transaction(self, root):
+        from fls_manager import backup_commit
+        from fls_manager.routes.backup import native_api as api, restore
+
+        self.seed(api, state='committing')
+        (root / 'scripts/original.py').write_bytes(b'original\n')
+        source = root / 'archive/scripts'
+        source.mkdir(parents=True)
+        (source / 'replacement.py').write_bytes(b'replacement\n')
+        entry = restore._stage_restore_directory(source, restore.SCRIPT_DIR)
+        rename = backup_commit._rename
+
+        def interrupt(source, destination, identity):
+            rename(source, destination, identity)
+            raise KeyboardInterrupt('interrupted script directory move')
+
+        with patch.object(backup_commit, '_rename', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                restore._commit_restore_directories([entry], preserve_runtime_identity=True,
+                    request_id=self.request_id)
+        return entry
+
+    def test_cookie_auth_can_query_and_explicitly_recover_prepared_scripts_without_environment_token(self):
+        with isolated_app() as (app, root), patch.dict(os.environ, FLS_TOKEN=''):
+            from fls_manager import backup_actions, backup_commit, native_sessions
+            from fls_manager.config import save_config
+
+            save_config({'admin_token': TOKEN})
+            client = app.test_client()
+            login = client.post('/api/auth/session', json={'token': TOKEN})
+            self.assertEqual(login.status_code, 200, login.json)
+            headers = {'X-CSRF-Token': login.json['csrf_token'],
+                'X-FLS-Installation': self.headers(app)['X-FLS-Installation']}
+            context, _ = backup_actions.prepare_restore('d' * 32, 'recover_directories', {},
+                app.secret_key, restore_id=self.request_id)
+            entry = self.prepare_script_transaction(root)
+            journal = root / backup_commit.JOURNAL_NAME / (self.request_id + '.json')
+            before = journal.read_bytes(), native_sessions.NATIVE_SESSION_FILE.read_bytes()
+            with (patch.object(backup_commit, 'recover', side_effect=AssertionError('GET recovered')),
+                    patch.object(backup_commit, 'finish', side_effect=AssertionError('GET cleaned'))):
+                for path in ('/restore-action-capabilities', '/restores/' + self.request_id,
+                        '/restore-action-requests/' + 'd' * 32):
+                    response = client.get(self.prefix + path, headers=headers)
+                    self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['receipt'], backup_actions.public_receipt(context.row))
+            self.assertEqual((journal.read_bytes(), native_sessions.NATIVE_SESSION_FILE.read_bytes()), before)
+            for path, bad, expected in (
+                    ('/restores/' + self.request_id + '/recover-directories', {'X-CSRF-Token': 'wrong'}, 400),
+                    ('/restores/' + self.request_id + '/recover-directories', {'X-FLS-Installation': 'f' * 32}, 409)):
+                response = client.post(self.prefix + path, json={'request_id': self.action_id,
+                    'record_result': True, 'confirm': True}, headers={**headers, **bad})
+                self.assertEqual(response.status_code, expected, response.json)
+            for method, path, body in (('get', '/api/status', None),
+                    ('post', '/api/auth/logout', None),
+                    ('post', '/api/auth/session', {'token': TOKEN})):
+                response = getattr(client, method)(path, json=body, headers=headers)
+                self.assertEqual(response.status_code, 503, response.json)
+                self.assertNotIn('Set-Cookie', response.headers)
+            self.assertEqual((journal.read_bytes(), native_sessions.NATIVE_SESSION_FILE.read_bytes()), before)
+            response = self.post(app, 'recover_directories', client=client, headers=headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json['receipt']['code'], 'directories_rolled_back')
+            self.assertEqual((root / 'scripts/original.py').read_bytes(), b'original\n')
+            self.assertFalse(entry['workspace'].exists())
+            self.assertFalse(journal.exists())
+            self.assertEqual(native_sessions.NATIVE_SESSION_FILE.read_bytes(), before[1])
+
+    def test_prepared_data_or_damaged_journal_cannot_open_session_database(self):
+        for mode in ('data', 'corrupt'):
+            with self.subTest(mode=mode), isolated_app() as (app, root):
+                from fls_manager import backup_commit, native_sessions
+                client = app.test_client()
+                self.assertEqual(client.post('/api/auth/session', json={'token': TOKEN}).status_code, 200)
+                if mode == 'data':
+                    self.prepare_directory(root)
+                else:
+                    self.prepare_script_transaction(root)
+                journal = root / backup_commit.JOURNAL_NAME / (self.request_id + '.json')
+                if mode == 'corrupt':
+                    journal.write_bytes(b'{')
+                before = journal.read_bytes()
+                with patch.object(native_sessions, '_connect', side_effect=AssertionError('opened unsafe sessions')):
+                    response = client.get(self.prefix + '/restore-action-capabilities')
+                self.assertEqual(response.status_code, 503, response.json)
+                self.assertNotIn('Set-Cookie', response.headers)
+                self.assertEqual(journal.read_bytes(), before)
+
+    def test_authentication_read_opt_in_does_not_leak_to_nested_business_access(self):
+        with isolated_app() as (_, root):
+            from fls_manager import storage
+            from fls_manager.config import load_auth_config, load_config
+            from fls_manager.data_access import directory_access, PanelStorageBusy
+            self.prepare_script_transaction(root)
+            with directory_access(allow_pending_scripts=True):
+                self.assertIn('security_verify_enabled', load_auth_config())
+                with self.assertRaises(PanelStorageBusy):
+                    load_config()
+                with self.assertRaises(PanelStorageBusy):
+                    storage.write_json(root / 'data/background.json', {})
+                with self.assertRaises(PanelStorageBusy):
+                    with directory_access(exclusive=True, recovery=True):
+                        self.fail('upgraded authentication reader')
+            for flags in ({'write': True}, {'exclusive': True}):
+                with self.assertRaises(ValueError):
+                    with directory_access(allow_pending_scripts=True, **flags):
+                        self.fail('writable authentication opt-in')
+            self.assertFalse((root / 'data/background.json').exists())
+
+    def test_pending_script_auth_keeps_verification_and_session_expiry_checks(self):
+        for mode in ('unverified', 'expired', 'rotated'):
+            with self.subTest(mode=mode), isolated_app() as (app, root):
+                from fls_manager import native_sessions
+                from fls_manager.config import save_config
+                client = app.test_client()
+                self.assertEqual(client.post('/api/auth/session', json={'token': TOKEN}).status_code, 200)
+                if mode == 'rotated':
+                    save_config({'security_verify_enabled': True})
+                else:
+                    with native_sessions._database() as connection:
+                        connection.execute('UPDATE native_sessions SET ' + (
+                            'verified=0' if mode == 'unverified' else 'expires_at=0'))
+                self.prepare_script_transaction(root)
+                before = native_sessions.NATIVE_SESSION_FILE.read_bytes()
+                response = client.get(self.prefix + '/restore-action-capabilities')
+                self.assertEqual(response.status_code, 401, response.json)
+                self.assertNotIn('Set-Cookie', response.headers)
+                self.assertEqual(native_sessions.NATIVE_SESSION_FILE.read_bytes(), before)
 
     def test_concurrent_submit_reserves_only_one_actual_start(self):
         with isolated_app() as (app, root):

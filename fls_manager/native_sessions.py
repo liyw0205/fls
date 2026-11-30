@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from flask import current_app, request
 
 from .paths import DATA_DIR
-from .config import load_config
+from .config import load_auth_config
 from .data_access import directory_access, PanelStorageBusy
 from .storage import storage_transaction
 
@@ -29,7 +29,7 @@ def _token_fingerprint(token):
     key = current_app.secret_key
     if isinstance(key, str):
         key = key.encode("utf-8")
-    cfg = load_config()
+    cfg = load_auth_config()
     credentials = [str(token), cfg["security_verify_enabled"],
                    cfg["security_verify_type"], cfg["totp_secret"]]
     return hmac.new(key, json.dumps(credentials).encode("utf-8"), hashlib.sha256).hexdigest()
@@ -73,7 +73,7 @@ def _connect(*, read_only=False):
 @contextmanager
 def _database(*, read_only=False):
     # Fingerprint reads and configuration changes share storage -> session order.
-    with directory_access(write=not read_only), storage_transaction(live_data=False), NATIVE_SESSION_LOCK:
+    with directory_access(write=not read_only, allow_pending_scripts=read_only), storage_transaction(live_data=False), NATIVE_SESSION_LOCK:
         if read_only and not NATIVE_SESSION_FILE.exists():
             yield None
             return

@@ -207,6 +207,12 @@ def load_config():
     cfg = read_json(CONFIG_FILE, {})
     return normalize_config_data(cfg)
 
+
+def load_auth_config():
+    cfg = read_json(CONFIG_FILE, {}, allow_pending_scripts=True)
+    return normalize_config_data(cfg)
+
+
 def save_config(cfg):
     with config_transaction():
         base = load_config()
@@ -226,7 +232,7 @@ def fls_get_admin_token():
     env_token = os.environ.get("FLS_TOKEN", "").strip()
     if env_token:
         return env_token
-    return str(load_config().get("admin_token", "") or "").strip()
+    return str(load_auth_config().get("admin_token", "") or "").strip()
 
 
 def initial_setup_required():

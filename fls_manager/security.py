@@ -10,7 +10,7 @@ import urllib.parse
 from pathlib import Path
 
 from .paths import DATA_DIR
-from .config import load_config
+from .config import load_auth_config
 from .data_access import directory_access
 from .storage import storage_transaction
 
@@ -20,7 +20,7 @@ FLS_CODE_EXPIRE_SECONDS = 300
 
 
 def security_config():
-    cfg = load_config()
+    cfg = load_auth_config()
 
     return {
         "enabled": bool(cfg.get("security_verify_enabled", False)),

@@ -15,15 +15,15 @@ def storage_transaction(*, live_data=True):
         yield
 
 
-def _file_access(file_path, *, write=False):
+def _file_access(file_path, *, write=False, allow_pending_scripts=False):
     from .paths import DATA_DIR
     if Path(file_path).absolute().is_relative_to(DATA_DIR.absolute()):
-        return directory_access(write=write)
+        return directory_access(write=write, allow_pending_scripts=allow_pending_scripts)
     return nullcontext()
 
 
-def read_json(file_path, default, *, strict=False):
-    with _file_access(file_path), _STORAGE_LOCK:
+def read_json(file_path, default, *, strict=False, allow_pending_scripts=False):
+    with _file_access(file_path, allow_pending_scripts=allow_pending_scripts), _STORAGE_LOCK:
         return _read_json_unlocked(file_path, default, strict=strict)
 
 
