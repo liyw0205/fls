@@ -123,6 +123,84 @@ class NativeBackupPreflightReceiptTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 503, response.json)
                 self.assertFalse(api.PREFLIGHT_ARCHIVE_DIR.exists())
 
+    def test_terminal_publication_and_liveness_are_one_observable_transition(self):
+        for outcome in ('ready', 'failed', 'cancelled', 'start_failed'):
+            with self.subTest(outcome=outcome), isolated_app() as (app, root):
+                from fls_manager.routes.backup import native_api as api
+                real_lock = api.PREFLIGHT_LOCK
+                real_write = api._write_preflight_record
+                real_inspect = api._inspect_preflight_archive
+                local = threading.local()
+                inspected, inspect_release = threading.Event(), threading.Event()
+                published, publish_release = threading.Event(), threading.Event()
+
+                class PublicationGate:
+                    def __enter__(self):
+                        return real_lock.__enter__()
+
+                    def __exit__(self, *args):
+                        result = real_lock.__exit__(*args)
+                        if getattr(local, 'terminal_written', False):
+                            local.terminal_written = False
+                            published.set()
+                            if not publish_release.wait(5):
+                                raise RuntimeError('fixture terminal publication gate timed out')
+                        return result
+
+                def write(request_id, record):
+                    real_write(request_id, record)
+                    if record['state'] in ('ready', 'failed', 'cancelled'):
+                        local.terminal_written = True
+
+                def inspect(archive, suffix, work_dir, event):
+                    inspected.set()
+                    if not inspect_release.wait(5):
+                        raise RuntimeError('fixture inspection gate timed out')
+                    if outcome == 'failed':
+                        raise api.PreflightStorageError('fixture storage exhausted')
+                    return real_inspect(archive, suffix, work_dir, event)
+
+                def start_failed(*args, **kwargs):
+                    raise RuntimeError('fixture worker could not start')
+
+                with (patch.object(api, 'PREFLIGHT_LOCK', PublicationGate()),
+                        patch.object(api, '_write_preflight_record', side_effect=write),
+                        patch.object(api, '_inspect_preflight_archive', side_effect=inspect),
+                        patch.object(api, 'start_directory_job',
+                            side_effect=start_failed if outcome == 'start_failed' else api.start_directory_job),
+                        ThreadPoolExecutor(max_workers=1) as pool):
+                    submitted = pool.submit(self.upload, app, self.archive())
+                    try:
+                        if outcome != 'start_failed':
+                            self.assertEqual(submitted.result(5).status_code, 202)
+                            self.assertTrue(inspected.wait(5))
+                            if outcome == 'cancelled':
+                                self.assertEqual(self.cancel(app).status_code, 202)
+                            inspect_release.set()
+                        self.assertTrue(published.wait(5))
+                        record_path = api.PREFLIGHT_DIR / (self.request_id + '.json')
+                        before = record_path.read_bytes()
+                        archive_path = api._preflight_archive_path(self.request_id)
+                        staged = archive_path.read_bytes() if archive_path.exists() else None
+                        for _ in range(2):
+                            response = app.test_client().get(self.prefix + '/preflights/' + self.request_id,
+                                headers=self.headers(app))
+                            self.assertEqual(response.status_code, 200, response.json)
+                            row = response.json['preflight']
+                            self.assertEqual(row['status'], 'failed' if outcome == 'start_failed' else outcome)
+                            self.assertFalse(row['active'], row)
+                            self.assertFalse(row['cancel_allowed'], row)
+                            self.assertNotIn(self.request_id, api.PREFLIGHT_ACTIVE)
+                            self.assertNotIn(self.request_id, api.PREFLIGHT_CANCEL_EVENTS)
+                            self.assertEqual(record_path.read_bytes(), before)
+                            self.assertEqual(archive_path.read_bytes() if archive_path.exists() else None, staged)
+                    finally:
+                        inspect_release.set()
+                        publish_release.set()
+                        response = submitted.result(5)
+                        self.assertEqual(response.status_code, 503 if outcome == 'start_failed' else 202)
+                        self.wait_terminal(api)
+
     def test_real_cancel_signal_is_independent_and_never_repeated(self):
         with isolated_app() as (app, root):
             from fls_manager.routes.backup import native_api as api

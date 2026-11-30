@@ -693,8 +693,9 @@ def _run_preflight_check(app, preflight_id, suffix, archive_path, cancel_event):
         finally:
             if work_dir is not None:
                 shutil.rmtree(work_dir, ignore_errors=True)
-            try:
-                with PREFLIGHT_LOCK:
+            # Readers must observe the terminal record and cleared liveness together.
+            with PREFLIGHT_LOCK:
+                try:
                     record = _read_preflight_record(preflight_id)
                     if record is not None and record["state"] == "checking":
                         if error_code:
@@ -706,10 +707,9 @@ def _run_preflight_check(app, preflight_id, suffix, archive_path, cancel_event):
                             record["state"] = "ready"
                             record["error_code"] = ""
                         _write_preflight_record(preflight_id, record)
-            except Exception:
-                pass
-            finally:
-                with PREFLIGHT_LOCK:
+                except Exception:
+                    pass
+                finally:
                     PREFLIGHT_ACTIVE.discard(preflight_id)
                     PREFLIGHT_CANCEL_EVENTS.pop(preflight_id, None)
 
@@ -1027,17 +1027,16 @@ def _create_preflight(upload, preflight_id, filename, suffix, *, action_context=
             raise PreflightStartError("preflight worker could not start") from exc
     except Exception as exc:
         error_code = _preflight_error_code(exc)
-        try:
-            with PREFLIGHT_LOCK:
+        with PREFLIGHT_LOCK:
+            try:
                 if archive_created:
                     archive_path.unlink(missing_ok=True)
                 record["state"] = "cancelled" if error_code == "preflight_cancelled" else "failed"
                 record["error_code"] = error_code
                 _write_preflight_record(preflight_id, record)
-        except Exception:
-            pass
-        finally:
-            with PREFLIGHT_LOCK:
+            except Exception:
+                pass
+            finally:
                 PREFLIGHT_ACTIVE.discard(preflight_id)
                 PREFLIGHT_CANCEL_EVENTS.pop(preflight_id, None)
         status_code = (
