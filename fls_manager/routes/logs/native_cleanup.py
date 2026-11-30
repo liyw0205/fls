@@ -1,10 +1,10 @@
 import json
 
-from flask import jsonify, request
+from flask import current_app, jsonify, request
 
 from .bp import bp
 from ._common import log_file_group_name
-from ... import log_cleanup
+from ... import log_cleanup, log_cleanup_actions
 from ...directory_jobs import directory_job_operation
 
 
@@ -75,6 +75,17 @@ def api_log_cleanup_request(request_id):
         return _response({"ok": True, "request": log_cleanup.get_cleanup_request(request_id)})
     except log_cleanup.CleanupError as exc:
         return _failure(exc)
+
+
+@bp.get("/api/logs/cleanup/action-requests/<request_id>")
+@directory_job_operation
+def api_log_cleanup_original_result(request_id):
+    try:
+        if request.args:
+            raise log_cleanup_actions.CleanupActionError("invalid_cleanup_query", 400)
+        return _response({"ok": True, "receipt": log_cleanup_actions.original_result(request_id, current_app.secret_key)})
+    except log_cleanup_actions.CleanupActionError as exc:
+        return _response({"ok": False, "code": exc.code}, exc.status)
 
 
 @bp.route("/api/logs/cleanup/requests/<request_id>/reconcile", methods=["POST"])
