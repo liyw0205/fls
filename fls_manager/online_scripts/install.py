@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ..paths import BASE_DIR, SCRIPT_DIR
 from ..directory_jobs import directory_job, start_directory_job
+from ..script_workspace import script_workspace_lease_path
 from ..directory_process import DirectoryProcess
 from ..log_access import open_log_file
 from ..models import TaskSchedulerReloadError, load_tasks
@@ -416,7 +417,7 @@ def command_list_to_text(cmd):
     return " ".join(str(x) for x in cmd)
 
 
-@directory_job()
+@directory_job(scripts=True)
 def run_logged_command(cmd, cwd, log_file, env=None, shell=False, install_id=""):
     append_log(log_file, "")
     append_log(
@@ -441,6 +442,7 @@ def run_logged_command(cmd, cwd, log_file, env=None, shell=False, install_id="")
                         ONLINE_INSTALL_LOCK.lease_path(install_id)
                         if install_id in ONLINE_INSTALL_LOCK.owners else None
                     ),
+                    admission_lease_paths=[script_workspace_lease_path()],
                 )
                 gate_attempted = True
                 proc.start()
@@ -499,6 +501,7 @@ def run_logged_command(cmd, cwd, log_file, env=None, shell=False, install_id="")
         raise InstallCommandError(f"命令执行失败，退出码：{return_code}", return_code)
 
 
+@directory_job(scripts=True)
 def download_online_script_logged(item, proxy_id, log_file, force=False, install_id=""):
     validate_proxy_id(proxy_id)
     SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
@@ -669,6 +672,7 @@ def download_online_script_logged(item, proxy_id, log_file, force=False, install
     raise RuntimeError("未知脚本类型")
 
 
+@directory_job(scripts=True)
 def install_worker(install_id, *args, **kwargs):
     with ONLINE_INSTALL_LOCK:
         owner = ONLINE_INSTALL_LOCK.owners.get(install_id)
@@ -928,4 +932,5 @@ def start_install_thread(
         ),
         name=f"fls-online-install-{install_id[:8]}",
         owner=ONLINE_INSTALL_LOCK.owners.get(install_id),
+        scripts=True,
     )

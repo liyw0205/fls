@@ -19,7 +19,8 @@ from .helpers import (
 
 from ...paths import BASE_DIR, LOG_DIR, SCRIPT_DEBUG_RUNS_FILE
 from ...storage import write_json
-from ...directory_jobs import DirectoryJobHistoryError, directory_job_operation, start_directory_job
+from ...directory_jobs import DirectoryJobHistoryError, directory_job, directory_job_operation, start_directory_job
+from ...script_workspace import script_workspace_lease_path
 from ...directory_process import DirectoryProcess
 from ...log_access import open_log_file
 from ...script_debug_coordination import DEBUG_RECEIPTS, DEBUG_IDENTITIES, debug_active, debug_active_ids
@@ -346,7 +347,7 @@ def script_debug_watch(debug_id, proc, log_fp):
 
 
 @bp.route("/scripts/debug/<path:rel_path>")
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def scripts_debug_run(rel_path):
     from ...script_rename import pending_script_rename
 
@@ -375,6 +376,7 @@ def _scripts_debug_run(rel_path):
     )
 
 
+@directory_job(scripts=True)
 def _start_script_debug_run(rel_path, request_id=""):
     from ...script_rename import pending_script_rename
 
@@ -442,6 +444,7 @@ def _start_script_debug_run(rel_path, request_id=""):
             shell=cmd_info.get("shell", False), stdout=log_fp, stderr=subprocess.STDOUT,
             lease_path=BASE_DIR / ".backup_native_restore.lock",
             job_lease_path=DEBUG_IDENTITIES.lease_path(debug_id), stop_grace_seconds=1,
+            admission_lease_paths=[script_workspace_lease_path()],
         )
         proc.start()
         with SCRIPT_DEBUG_LOCK:
@@ -456,6 +459,7 @@ def _start_script_debug_run(rel_path, request_id=""):
         start_directory_job(
             _managed_debug_watch, args=(info, proc, log_fp, workspace), owner=owner,
             name=f"fls-script-debug-{debug_id[:8]}",
+            scripts=True,
         )
     except Exception as e:
         # Handoff failed: keep the admission and request leases until cleanup is certain.

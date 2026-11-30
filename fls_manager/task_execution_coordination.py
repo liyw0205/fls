@@ -14,6 +14,7 @@ from .backup_lease import release_process_lease, try_process_lease
 from .directory_jobs import DirectoryJobHistoryError, DirectoryJobLock, _acquire_job_lease
 from .directory_process import DirectoryProcess
 from .paths import BASE_DIR, LOG_DIR
+from .script_workspace import acquire_script_workspace_lease, script_workspace_lease_path
 from .receipt_io import open_receipt as _open_receipt, publish_receipt as _publish_receipt
 
 
@@ -140,8 +141,10 @@ class TaskExecution:
         self.terminal = "unknown"
         self.failed = False
         self.lease = _acquire_job_lease()
+        self.script_lease = None
         self.owner = None
         try:
+            self.script_lease = acquire_script_workspace_lease()
             with EXECUTIONS:
                 row = _read(_receipt_path(task_id))
                 if row is not None and _active(row["history_id"]):
@@ -160,9 +163,14 @@ class TaskExecution:
                 _write(dict(task_id=task_id, history_id=history_id, status="starting", stop_requested=False,
                             previous_history_id=previous.history_id if previous is not None else None))
         except BaseException:
-            if self.owner is not None:
-                self.owner.close()
-            release_process_lease(self.lease)
+            try:
+                if self.owner is not None:
+                    self.owner.close()
+            finally:
+                try:
+                    release_process_lease(self.script_lease)
+                finally:
+                    release_process_lease(self.lease)
             raise
 
     def retain(self):
@@ -233,7 +241,10 @@ class TaskExecution:
             try:
                 self.owner.close()
             finally:
-                release_process_lease(self.lease)
+                try:
+                    release_process_lease(self.script_lease)
+                finally:
+                    release_process_lease(self.lease)
 
 
 class TaskProcess:
@@ -247,6 +258,7 @@ class TaskProcess:
             stdout=stdout, stderr=subprocess.STDOUT,
             lease_path=BASE_DIR / ".backup_native_restore.lock",
             job_lease_path=IDENTITIES.lease_path(execution.history_id), stop_grace_seconds=1,
+            admission_lease_paths=[script_workspace_lease_path()],
         )
         execution.process = self.inner
         self.inner.start()

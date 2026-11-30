@@ -23,6 +23,7 @@ from .helpers import (
 
 from ...paths import BASE_DIR, SCRIPT_DIR
 from ...directory_jobs import directory_job_operation
+from ...script_workspace import script_workspace_lease_path
 from ...data_access import PanelStorageBusy
 from ...directory_process import DirectoryProcess
 from ...utils import h
@@ -202,6 +203,7 @@ def _clone_repo_atomic(url, target, proxy_id, env):
             command, workspace=staging_parent, cwd=SCRIPT_DIR,
             env=dict(env, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS=""),
             lease_path=BASE_DIR / ".backup_native_restore.lock", stdout=None, stderr=None,
+            admission_lease_paths=[script_workspace_lease_path()],
         )
         process.start()
         return_code = process.wait()
@@ -224,7 +226,7 @@ def _clone_repo_atomic(url, target, proxy_id, env):
 
 
 @bp.route("/pull/fetch", methods=["GET", "POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def pull_fetch():
     current_rel = request.args.get("p", "").strip().strip("/")
     msg = ""
@@ -333,7 +335,7 @@ def pull_fetch():
 
 
 @bp.route("/pull/import", methods=["GET", "POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def pull_import():
     current_rel = request.args.get("p", "").strip().strip("/")
     msg = ""

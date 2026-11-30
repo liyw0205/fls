@@ -93,6 +93,7 @@ jobs:
           tests/test_native_task_save_receipts.py tests/test_native_script_file_receipts.py
           tests/test_native_script_rename_receipts.py
           tests/test_native_script_directory_delete.py
+          tests/test_script_workspace_lease.py
           tests/test_native_action_receipts.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
   time_configuration:

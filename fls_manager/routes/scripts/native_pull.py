@@ -22,6 +22,7 @@ from ...models import load_proxies
 from ...proxy import github_proxy_url, requests_proxy_dict, validate_proxy_id
 from ...script_files import script_file_target
 from ...storage import write_json
+from ...script_workspace import script_workspace_cleanup
 from ...utils import now_str
 
 SCRIPT_PULL_MAX_BYTES = 64 * 1024 * 1024
@@ -242,7 +243,9 @@ def _refresh_locked():
                 status = "unknown"
                 row = dict(row, error_code="worker_interrupted")
                 try:
-                    _clean_temp(script_file_target(row.get("path", "")), job_id)
+                    with script_workspace_cleanup() as allowed:
+                        if allowed:
+                            _clean_temp(script_file_target(row.get("path", "")), job_id)
                 except ValueError:
                     pass
         if status not in SCRIPT_PULL_TERMINAL + SCRIPT_PULL_ACTIVE:
@@ -605,7 +608,7 @@ def _request_fingerprint(url, path, proxy_id):
 
 
 @bp.route("/api/scripts/pull", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_pull_submit():
     try:
         _ensure_loaded()
@@ -700,6 +703,7 @@ def api_script_pull_submit():
                 args=(job_id, url, proxy_id),
                 name=f"fls-script-pull-{job_id[:8]}",
                 owner=owner,
+                scripts=True,
             )
         except Exception:
             owner.close()

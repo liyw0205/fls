@@ -51,7 +51,7 @@ def _guard_file_mutation(target):
 
 
 @bp.route("/pull/new", methods=["GET", "POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def scripts_new():
     current_rel = request.args.get("p", "").strip().strip("/")
     msg = ""
@@ -149,7 +149,7 @@ def scripts_new():
 
 
 @bp.route("/scripts/view", methods=["GET", "POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def scripts_view():
     raw = request.args.get("path", "").strip()
     posted_content = request.form.get("content", "") if request.method == "POST" else None
@@ -252,7 +252,7 @@ def scripts_view():
 
 
 @bp.route("/scripts/rename", methods=["GET", "POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def scripts_rename():
     raw = request.args.get("path", "").strip()
     msg = ""
@@ -388,7 +388,7 @@ def json_text(update):
 
 
 @bp.route("/scripts/rename-recovery/<operation_id>", methods=["GET", "POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def scripts_rename_recovery(operation_id):
     try:
         with TASKS_MUTATION_LOCK, TASK_FILES_LOCK:
@@ -450,7 +450,7 @@ def scripts_download(rel_path):
 
 
 @bp.route("/scripts/delete/<path:rel_path>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def scripts_delete(rel_path):
     target = script_safe_path(rel_path)
 

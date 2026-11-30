@@ -21,6 +21,7 @@ from ...directory_jobs import (
     directory_job_rows, start_directory_job,
 )
 from ...directory_process import DirectoryProcess
+from ...script_workspace import script_workspace_cleanup, script_workspace_lease_path
 from .native_pull import (
     SCRIPT_PULL_ID_RE,
     _error,
@@ -316,12 +317,14 @@ def _refresh_locked():
                             row.get("stage_ino"),
                         )
                         if all(type(value) is int for value in stage_identity):
-                            _remove_entry(
-                                target,
-                                parent_fd,
-                                _stage_name(job_id),
-                                stage_identity,
-                            )
+                            with script_workspace_cleanup() as allowed:
+                                if allowed:
+                                    _remove_entry(
+                                        target,
+                                        parent_fd,
+                                        _stage_name(job_id),
+                                        stage_identity,
+                                    )
                     finally:
                         if parent_fd is not None:
                             os.close(parent_fd)
@@ -481,6 +484,7 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
             command, workspace=stage_path, cwd=str(SCRIPT_DIR), env=env,
             lease_path=BASE_DIR / ".backup_native_restore.lock",
             job_lease_path=SCRIPT_REPO_PULL_LOCK.lease_path(job_id),
+            admission_lease_paths=[script_workspace_lease_path()],
             pass_fds=(parent_fd,) if parent_fd is not None else (),
         )
         reader = threading.Thread(
@@ -678,7 +682,7 @@ def _safe_repo_url(raw):
 
 
 @bp.route("/api/scripts/repo-pull", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_repo_pull_submit():
     try:
         _ensure_loaded()
@@ -778,6 +782,7 @@ def api_script_repo_pull_submit():
                 args=(job_id, url, proxy_id, relative, target, parent_fd, parent_identity),
                 name=f"fls-repo-pull-{job_id[:8]}",
                 owner=owner,
+                scripts=True,
             )
         except Exception:
             owner.close()

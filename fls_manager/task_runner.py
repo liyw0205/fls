@@ -1024,7 +1024,7 @@ def _start_task_worker_body(task_id, task_snapshot, cmd_info, process_name, log_
 def run_task_now(task_id, source="manual", retry_attempt=0, retry_token=None):
     from .script_rename import pending_script_rename
 
-    with directory_job(), TASKS_MUTATION_LOCK:
+    with directory_job(scripts=True), TASKS_MUTATION_LOCK:
         try:
             pending = pending_script_rename(task_id=task_id, task=get_task(task_id))
         except Exception as e:

@@ -5,7 +5,7 @@ import os
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 
 from .backup_lease import release_process_lease, try_process_lease
@@ -219,18 +219,23 @@ def _acquire_job_lease():
 
 
 @contextmanager
-def directory_job():
-    fd = _acquire_job_lease()
-    try:
+def directory_job(*, scripts=False):
+    with ExitStack() as resources:
+        resources.callback(release_process_lease, _acquire_job_lease())
+        if scripts:
+            from .script_workspace import script_workspace
+
+            resources.enter_context(script_workspace())
         yield
-    finally:
-        release_process_lease(fd)
 
 
-def directory_job_operation(function):
+def directory_job_operation(function=None, *, scripts=False):
+    if function is None:
+        return lambda target: directory_job_operation(target, scripts=scripts)
+
     @wraps(function)
     def guarded(*args, **kwargs):
-        with directory_job():
+        with directory_job(scripts=scripts):
             try:
                 return function(*args, **kwargs)
             except DirectoryJobHistoryError:
@@ -244,9 +249,10 @@ def directory_job_operation(function):
     return guarded
 
 
-def start_directory_job(target, *, args=(), name, owner=None):
+def start_directory_job(target, *, args=(), name, owner=None, scripts=False):
     # Reserve a separate worker lease before starting, while the request owns its lease.
-    fd = _acquire_job_lease()
+    resources = ExitStack()
+    resources.enter_context(directory_job(scripts=scripts))
 
     def run():
         try:
@@ -256,7 +262,7 @@ def start_directory_job(target, *, args=(), name, owner=None):
                 if owner is not None:
                     owner.close()
             finally:
-                release_process_lease(fd)
+                resources.close()
 
     worker = None
     try:
@@ -264,6 +270,6 @@ def start_directory_job(target, *, args=(), name, owner=None):
         worker.start()
     except BaseException:
         if worker is None or worker.ident is None:
-            release_process_lease(fd)
+            resources.close()
         raise
     return worker

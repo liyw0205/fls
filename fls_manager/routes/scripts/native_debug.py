@@ -134,7 +134,7 @@ def api_script_debug_runs():
 
 
 @bp.route("/api/scripts/debug-runs", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_debug_start():
     body, error = _json_body()
     if error:

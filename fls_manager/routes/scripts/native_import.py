@@ -23,6 +23,7 @@ from ...directory_jobs import (
 from ...paths import DATA_DIR, SCRIPT_DIR, SCRIPT_IMPORT_JOBS_FILE
 from ...script_files import script_file_target
 from ...storage import write_json
+from ...script_workspace import script_workspace_cleanup
 from ...utils import now_str
 
 SCRIPT_IMPORT_MAX_BYTES = 64 * 1024 * 1024
@@ -417,7 +418,9 @@ def _cleanup_job_artifacts(job):
         parent_fd = None
         try:
             target, parent_fd, _identity = _open_parent(job["path"])
-            _remove_stage(target, parent_fd, job_id)
+            with script_workspace_cleanup() as allowed:
+                if allowed:
+                    _remove_stage(target, parent_fd, job_id)
         finally:
             if parent_fd is not None:
                 os.close(parent_fd)
@@ -650,7 +653,7 @@ def _run_import(job_id):
 
 
 @bp.route("/api/scripts/import", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_import_submit():
     try:
         _ensure_loaded()
@@ -779,6 +782,7 @@ def api_script_import_submit():
                     args=(job_id,),
                     name=f"fls-script-import-{job_id[:8]}",
                     owner=owner,
+                    scripts=True,
                 )
             except Exception:
                 SCRIPT_IMPORT_CANCEL.pop(job_id, None)

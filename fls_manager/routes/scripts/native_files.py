@@ -274,7 +274,7 @@ def api_script_delete_preview():
 
 
 @bp.route("/api/scripts/file", methods=["GET", "PUT", "POST", "DELETE"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_file():
     if request.method == "GET":
         raw_path = request.args.get("path")
@@ -514,7 +514,7 @@ def api_script_rename_preview():
 
 
 @bp.route("/api/scripts/rename", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_rename():
     data, error = _json_body()
     if error is not None:
@@ -671,7 +671,7 @@ def api_script_rename_status(operation_id):
 
 
 @bp.route("/api/scripts/rename/<operation_id>/recovery", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_script_rename_recovery(operation_id):
     if not _rename_identifier(operation_id):
         return _error("operation_id 无效", 400, "invalid_operation_id")

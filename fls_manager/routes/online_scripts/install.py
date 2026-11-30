@@ -372,7 +372,7 @@ def _start_install_job_inner(
 
 
 @bp.route("/online-scripts/install/<script_id>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def online_scripts_install(script_id):
     raw_request_id = request.form.get("request_id", "")
     try:
@@ -706,7 +706,7 @@ def _api_install_rejected(request_id, message, status_code, *, retry_allowed=Fal
 
 
 @bp.route("/api/online-scripts/install/<script_id>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_online_scripts_install(script_id):
     if request.is_json:
         data = request.get_json(silent=True)
@@ -947,13 +947,13 @@ def _retry_unstarted_install_receipt(install_id):
 
 
 @bp.route("/online-scripts/install-start-retry/<install_id>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def online_scripts_install_start_retry(install_id):
     return _retry_unstarted_install_receipt(install_id)
 
 
 @bp.route("/api/online-scripts/install-start-retry/<install_id>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 def api_online_scripts_install_start_retry(install_id):
     if not re.fullmatch(r"[a-f0-9]{32}", install_id or ""):
         return jsonify(ok=False, request_id=install_id, msg="在线脚本安装请求标识无效"), 400
@@ -1623,7 +1623,7 @@ def api_online_scripts_install_reload(install_id):
 
 
 @bp.route("/online-scripts/install-retry/<install_id>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 @_claim_install_operation
 def online_scripts_install_retry(install_id):
     try:
@@ -1766,7 +1766,7 @@ def online_scripts_install_retry(install_id):
 
 
 @bp.route("/api/online-scripts/install-retry/<install_id>", methods=["POST"])
-@directory_job_operation
+@directory_job_operation(scripts=True)
 @_claim_install_operation
 def api_online_scripts_install_retry(install_id):
     if not re.fullmatch(r"[a-f0-9]{32}", install_id or ""):
