@@ -2,6 +2,7 @@ import json
 import re
 
 from . import _common as backup
+from ... import backup_actions
 from ...storage import storage_transaction, write_json
 
 
@@ -52,7 +53,7 @@ def submit_backup_deletion(data, *, missing_is_unknown=False):
         return result("备份目录无法读取，请修复目录权限后刷新列表", 500, deleted=None)
 
 
-def submit_backup_cancellation(job_id):
+def submit_backup_cancellation(job_id, *, action_context=None):
     def result(message, status, *, accepted=False, **extra):
         return {"ok": status == 200, "msg": message, "job_id": job_id,
                 "accepted": accepted, **extra}, status
@@ -70,6 +71,8 @@ def submit_backup_cancellation(job_id):
         if not info:
             return result("任务不存在", 404)
         if not info.get("running") and info.get("status") == "已取消":
+            if action_context is not None:
+                backup_actions.finish(action_context, "unknown", "legacy_result_unavailable")
             return result("备份已取消，未重复执行", 200, accepted=True, job=dict(info))
         if info.get("status") == "结果未知" or info.get("running") and (
             not live or backup.BACKUP_CANCEL_EVENTS.get(job_id) is None
@@ -77,10 +80,14 @@ def submit_backup_cancellation(job_id):
             return result("备份任务状态未知，面板重启后无法取消", 409, accepted=None, job=dict(info))
         if not info.get("running"):
             if info.get("cancel_requested"):
+                if action_context is not None:
+                    backup_actions.finish(action_context, "unknown", "legacy_result_unavailable")
                 return result("原取消请求已接受，实际结果：" + str(info.get("status")), 200, accepted=True, job=dict(info))
             return result("备份任务已结束", 409, job=dict(info))
         event = backup.BACKUP_CANCEL_EVENTS[job_id]
         if info.get("cancel_requested") and event.is_set():
+            if action_context is not None:
+                backup_actions.finish(action_context, "unknown", "legacy_result_unavailable")
             return result("已请求取消，请查询实际终态", 200, accepted=True, job=dict(info))
         try:
             previous = backup._load_persisted_backup_job(job_id)
@@ -115,10 +122,12 @@ def submit_backup_cancellation(job_id):
             status = 503
         info.update(proposed)
         event.set()
+        if action_context is not None:
+            backup_actions.finish(action_context, "accepted", "cancel_requested")
         return result(message, status, accepted=True, cancel_saved=saved, job=dict(info))
 
 
-def submit_backup_creation(data):
+def submit_backup_creation(data, *, action_context=None):
     def result(message, status, **extra):
         return {"ok": status == 200, "msg": message, "resolved": True, **extra}, status
 
@@ -152,6 +161,9 @@ def submit_backup_creation(data):
                 if record["items"] != items:
                     return result("该请求已用于其他备份范围，请先查询原请求", 409, resolved=False)
             info = backup.get_backup_job(request_id)
+            if action_context is not None and (record is not None or info is not None):
+                backup_actions.finish(action_context, "unknown", "legacy_result_unavailable")
+                return result("原请求缺少独立结果证据，请明确查看当前作业", 200)
             if info:
                 if not record or info.get("items") != items:
                     return result("备份作业与请求不一致，未重复创建", 409)
@@ -168,6 +180,8 @@ def submit_backup_creation(data):
                 return result("上次请求在启动前中断，请确认后继续原备份", 409, resolved=False, confirm_required=True)
             with backup.BACKUP_ACTIVITY_CONDITION:
                 if backup.RESTORE_ACTIVE:
+                    if action_context is not None:
+                        backup_actions.finish(action_context, "rejected", "busy")
                     return result("正在恢复备份，请恢复结束后继续原请求", 409, resolved=False)
             record = {"request_id": request_id, "items": items, "state": "prepared"}
             write_json(path, record)
@@ -185,11 +199,15 @@ def submit_backup_creation(data):
                 if info:
                     return result("备份启动未完成，请查看原作业状态", 503, job_id=request_id, job=info)
                 return result("备份状态未保存，任务未启动，请修复存储后继续原请求", 500, resolved=False)
+            if action_context is not None:
+                backup_actions.finish(action_context, "accepted", "backup_submitted")
             record["state"] = "submitted"
             try:
                 write_json(path, record)
             except Exception:
                 return result("备份已提交，提交回执保存失败，请继续查看原作业", 503, job_id=request_id)
             return result("备份已提交", 200, job_id=request_id)
+        except backup_actions.BackupActionError:
+            raise
         except Exception:
             return result("备份请求或作业记录无法确认，请修复存储后查询原请求", 500, resolved=False)

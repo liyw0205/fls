@@ -24,7 +24,8 @@ from .dependency_process import DependencyProcess, cleanup_previous_process
 from . import dependency_evidence, dependency_maintenance, directory_evidence
 from ...storage import storage_transaction, write_json
 from ...sensitive import mask_sensitive_text
-from ... import backup_commit
+from ... import backup_actions, backup_commit
+from ...directory_jobs import directory_job_operation
 from ...data_access import directory_access, PanelStorageBusy
 from ...backup_lease import try_process_lease as _try_process_lease, release_process_lease as _release_process_lease
 from ...receipt_io import open_receipt, publish_receipt
@@ -1175,9 +1176,11 @@ def api_backup_native_request(request_id):
 
 @bp.route(NATIVE_PREFIX + "/jobs", methods=["POST"])
 def api_backup_native_create():
-    body, error = _json_body({"request_id", "items", "confirm_retry"}, {"request_id", "items"})
+    body, error = _json_body({"request_id", "items", "confirm_retry", "record_result"}, {"request_id", "items"})
     if error:
         return error
+    if "record_result" in body:
+        return _recorded_backup_action("create", body)
     if not isinstance(body["request_id"], str) or not REQUEST_ID_RE.fullmatch(body["request_id"]):
         return _error("invalid_request_id", "备份请求标识无效", 400)
     if (not isinstance(body["items"], list) or not body["items"]
@@ -1208,10 +1211,16 @@ def api_backup_native_create():
 
 @bp.route(NATIVE_PREFIX + "/files/delete", methods=["POST"])
 def api_backup_native_delete():
-    body, error = _json_body({"request_id", "filename", "version"},
+    body, error = _json_body({"request_id", "filename", "version", "record_result"},
                              {"request_id", "filename", "version"})
     if error:
         return error
+    if "record_result" in body:
+        return _recorded_backup_action("delete", body)
+    return _delete_backup_file(body)
+
+
+def _delete_backup_file(body, *, action_context=None):
     request_id, filename, version = body["request_id"], body["filename"], body["version"]
     if not isinstance(request_id, str) or not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "备份请求标识无效", 400)
@@ -1270,6 +1279,8 @@ def api_backup_native_delete():
             )
             deleted = result.get("deleted")
             if deleted is True:
+                if action_context is not None:
+                    backup_actions.finish(action_context, "completed", "deleted")
                 receipt["state"] = "deleted"
                 try:
                     write_json(_delete_receipt_path(request_id), receipt)
@@ -1287,6 +1298,8 @@ def api_backup_native_delete():
                                            status=delete_status if delete_status >= 400 else 503,
                                            deleted=None, replayed=replayed,
                                            accepted=None, code="delete_result_unknown")
+    except backup_actions.BackupActionError:
+        raise
     except Exception:
         return _error("delete_unavailable", "备份删除状态无法确认，请查询原请求后再操作", 500)
 
@@ -1295,9 +1308,13 @@ def api_backup_native_delete():
 def api_backup_native_cancel(job_id):
     if not JOB_ID_RE.fullmatch(job_id):
         return _error("invalid_job_id", "备份作业标识无效", 400)
-    body, error = _json_body(set(), set())
+    body, error = _json_body({"request_id", "record_result"}, set())
     if error:
         return error
+    if "record_result" in body:
+        return _recorded_backup_action("cancel", body, job_id=job_id)
+    if body:
+        return _error("invalid_body", "请求字段无效", 400)
     payload, status = submit_backup_cancellation(job_id)
     safe = {"ok": payload.get("ok") is True,
             "accepted": payload.get("accepted"),
@@ -1310,6 +1327,89 @@ def api_backup_native_cancel(job_id):
     except Exception:
         safe["job"] = None
     return _response(safe, status)
+
+
+@directory_job_operation
+def _recorded_backup_action(action, body, *, job_id=None):
+    context = None
+    try:
+        allowed = {"request_id", "record_result"} | {
+            "create": {"items"}, "delete": {"filename", "version"}, "cancel": set()}[action]
+        if (set(body) != allowed or body["record_result"] is not True or request.args
+                or not backup_actions.valid_id(request.headers.get("X-FLS-Installation"))
+                or not backup_actions.valid_id(body["request_id"])):
+            raise backup_actions.BackupActionError("invalid_backup_body", 400)
+        data = {key: value for key, value in body.items() if key != "record_result"}
+        if action == "create":
+            items = data["items"]
+            if (not isinstance(items, list) or not items or len(items) > 2
+                    or any(item not in ("data", "scripts") for item in items)
+                    or len(set(items)) != len(items)):
+                raise backup_actions.BackupActionError("invalid_backup_body", 400)
+            data["items"] = [item for item in ("data", "scripts") if item in items]
+            job_id = data["request_id"]
+        elif action == "delete":
+            try:
+                backup.validate_backup_filename(data["filename"])
+            except ValueError:
+                raise backup_actions.BackupActionError("invalid_backup_body", 400) from None
+            if not isinstance(data["version"], str) or not re.fullmatch(r"[a-f0-9]{64}", data["version"]):
+                raise backup_actions.BackupActionError("invalid_backup_body", 400)
+        elif not backup_actions.valid_job_id(job_id) or job_id == data["request_id"]:
+            raise backup_actions.BackupActionError("invalid_backup_body", 400)
+        context, created = backup_actions.prepare(data["request_id"], action, data, current_app.secret_key, job_id=job_id)
+        if not created:
+            return _response({"ok": True, "receipt": backup_actions.public_receipt(context.row)})
+        with backup.BACKUP_JOB_LOCK, storage_transaction():
+            if (_read_create_receipt(data["request_id"]) is not None
+                    or _read_delete_receipt(data["request_id"]) is not None):
+                backup_actions.finish(context, "unknown", "legacy_result_unavailable")
+                return _response({"ok": True, "receipt": backup_actions.public_receipt(context.row)})
+            if action == "create":
+                payload, status = submit_backup_creation(data, action_context=context)
+            elif action == "cancel":
+                payload, status = submit_backup_cancellation(job_id, action_context=context)
+                if payload.get("accepted") is False and status in (404, 409):
+                    backup_actions.finish(context, "rejected", "not_found" if status == 404 else "not_cancellable")
+            else:
+                response = _delete_backup_file(data, action_context=context)
+                status, payload = response.status_code, response.get_json()
+                if context.row["state"] == "prepared":
+                    if payload.get("deleted") is False:
+                        backup_actions.finish(context, "failed", "not_deleted")
+                    elif payload.get("code") in ("file_not_found", "stale_file"):
+                        backup_actions.finish(context, "rejected", "not_found" if status == 404 else "stale_file")
+        return _response({"ok": status < 400, "receipt": backup_actions.public_receipt(context.row)}, status)
+    except backup_actions.BackupActionError as exc:
+        return _response({"ok": False, "code": exc.code,
+            **({"receipt": backup_actions.public_receipt(context.row)} if context is not None else {})}, exc.status)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return _response({"ok": False, "code": "backup_action_unknown",
+            **({"receipt": backup_actions.public_receipt(context.row)} if context is not None else {})}, 503)
+
+
+@bp.get(NATIVE_PREFIX + "/action-requests/<request_id>")
+@directory_job_operation
+def api_backup_native_original_result(request_id):
+    try:
+        if request.args:
+            raise backup_actions.BackupActionError("invalid_backup_query", 400)
+        return _response({"ok": True, "receipt": backup_actions.original_result(request_id, current_app.secret_key)})
+    except backup_actions.BackupActionError as exc:
+        return _response({"ok": False, "code": exc.code}, exc.status)
+
+
+@bp.get(NATIVE_PREFIX + "/action-capabilities")
+@directory_job_operation
+def api_backup_native_action_capabilities():
+    if request.args:
+        return _response({"ok": False, "code": "invalid_backup_query"}, 400)
+    return _response({"ok": True, "capabilities": {
+        "version": 1, "original_results": True, "actions": list(backup_actions.ACTIONS),
+        "max_records": backup_actions.MAX_RECORDS, "max_record_bytes": backup_actions.MAX_RECORD_BYTES,
+        "automatic_expiry": False}})
 
 
 @bp.route(NATIVE_PREFIX + "/files/<path:filename>/download")

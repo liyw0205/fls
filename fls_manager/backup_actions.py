@@ -1,0 +1,246 @@
+"""Preserve direct backup action evidence independently of jobs and archive state."""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import backup_commit
+from .action_receipts import _unique
+from .backup_lease import release_process_lease, try_process_lease
+from .paths import BASE_DIR
+from .receipt_io import open_receipt, publish_receipt
+
+MAX_RECORDS = 4096
+MAX_RECORD_BYTES = 16 * 1024
+ACTIONS = ("create", "delete", "cancel")
+_FIELDS = {"version", "request_id", "action", "intent", "state", "status", "job_id", "code"}
+_OUTCOMES = {
+    "create": {("accepted", "backup_submitted"), ("rejected", "busy")},
+    "delete": {("completed", "deleted"), ("failed", "not_deleted"),
+               ("rejected", "not_found"), ("rejected", "stale_file")},
+    "cancel": {("accepted", "cancel_requested"), ("rejected", "not_found"), ("rejected", "not_cancellable")},
+}
+_LOCK = threading.Lock()
+
+
+class BackupActionError(ValueError):
+    def __init__(self, code="backup_receipt_unavailable", status=503):
+        self.code, self.status = code, status
+        super().__init__(code)
+
+
+@dataclass
+class BackupContext:
+    row: dict
+    key: object = field(repr=False)
+
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
+
+
+def valid_job_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+def _encoded(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _signature(value, key, domain):
+    key = key.encode("utf-8") if isinstance(key, str) else key
+    if not isinstance(key, bytes) or not key:
+        raise ValueError("backup signing key unavailable")
+    return hmac.new(key, b"fls-backup-action-v1:" + domain + b":" + _encoded(value), hashlib.sha256).hexdigest()
+
+
+def _validate(row):
+    if (not isinstance(row, dict) or set(row) != _FIELDS
+            or type(row["version"]) is not int or row["version"] != 1
+            or not valid_id(row["request_id"]) or row["action"] not in ACTIONS
+            or not isinstance(row["intent"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["intent"])):
+        raise ValueError("invalid backup action schema")
+    action, job_id = row["action"], row["job_id"]
+    if (action == "create" and job_id != row["request_id"]
+            or action == "delete" and job_id is not None
+            or action == "cancel" and (not valid_job_id(job_id) or job_id == row["request_id"])):
+        raise ValueError("invalid backup action binding")
+    outcome = row["status"], row["code"]
+    if row["state"] == "prepared" and outcome == ("unknown", "interrupted"):
+        return
+    if row["state"] == "finished" and (outcome in _OUTCOMES[action]
+            or outcome == ("unknown", "legacy_result_unavailable")):
+        return
+    raise ValueError("contradictory backup action outcome")
+
+
+def _path(request_id):
+    if not valid_id(request_id):
+        raise BackupActionError("invalid_backup_request_id", 400)
+    return BASE_DIR / ".backup_action_requests" / (request_id + ".json")
+
+
+def _parents(*, create=False):
+    base = backup_commit._identity(BASE_DIR)
+    if not backup_commit._valid_identity(base, directory=True):
+        raise ValueError("invalid backup base directory")
+    directory = BASE_DIR / ".backup_action_requests"
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    identity = backup_commit._identity(directory)
+    if identity is None:
+        raise FileNotFoundError()
+    if not backup_commit._valid_identity(identity, directory=True):
+        raise ValueError("invalid backup receipt directory")
+    if os.name != "nt":
+        info = directory.lstat()
+        if stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.geteuid():
+            raise ValueError("backup receipt directory is not private")
+    return ((BASE_DIR, base), (directory, identity))
+
+
+def _read(request_id, key):
+    path = _path(request_id)
+    checked = _parents()
+    with os.fdopen(open_receipt(path), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink not in (0, 1)
+                or info.st_size > MAX_RECORD_BYTES or getattr(info, "st_file_attributes", 0) & 0x400
+                or os.name != "nt" and (stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.geteuid())):
+            raise ValueError("invalid backup receipt file")
+        raw = stream.read(MAX_RECORD_BYTES + 1)
+    for parent, identity in checked:
+        backup_commit._expect(parent, identity)
+    if len(raw) > MAX_RECORD_BYTES:
+        raise ValueError("oversized backup receipt")
+    row = json.loads(raw, object_pairs_hook=_unique)
+    if not isinstance(row, dict):
+        raise ValueError("invalid backup receipt")
+    signature = row.pop("signature", None)
+    if (not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature)
+            or not hmac.compare_digest(signature, _signature(row, key, b"receipt"))):
+        raise ValueError("invalid backup receipt signature")
+    _validate(row)
+    if row["request_id"] != request_id:
+        raise ValueError("backup receipt identity mismatch")
+    return row
+
+
+def _write(row, key):
+    _validate(row)
+    raw = _encoded({**row, "signature": _signature(row, key, b"receipt")})
+    if len(raw) > MAX_RECORD_BYTES:
+        raise ValueError("oversized backup receipt")
+    checked = _parents(create=True)
+    path = _path(row["request_id"])
+    previous = backup_commit._identity(path)
+    if previous is not None and not backup_commit._valid_identity(previous, directory=False):
+        raise ValueError("invalid backup receipt target")
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".backup-action-", dir=path.parent)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for parent, identity in checked:
+            backup_commit._expect(parent, identity)
+        backup_commit._expect(path, previous)
+        publish_receipt(Path(temporary), path)
+        for parent, _ in reversed(checked):
+            backup_commit._sync_directory(parent)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
+@contextmanager
+def _locked():
+    lease = None
+    try:
+        with _LOCK:
+            deadline = time.monotonic() + 5
+            path = BASE_DIR / ".backup_action_requests.lock"
+            while lease is None:
+                lease = try_process_lease(path)
+                if lease is None:
+                    if time.monotonic() >= deadline:
+                        raise BackupActionError("backup_receipts_busy")
+                    time.sleep(0.01)
+            held, identity = os.fstat(lease), backup_commit._identity(path)
+            if (held.st_nlink != 1 or identity is None
+                    or (held.st_dev, held.st_ino) != (identity["device"], identity["inode"])):
+                raise ValueError("backup lock identity changed")
+            yield
+    except BackupActionError:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
+        raise BackupActionError() from None
+    finally:
+        release_process_lease(lease)
+
+
+def public_receipt(row):
+    return {"request_id": row["request_id"], "kind": "backup", "action": row["action"],
+            "state": "unknown" if row["state"] == "prepared" else "recorded",
+            "status": row["status"], "job_id": row["job_id"], "code": row["code"]}
+
+
+def original_result(request_id, key):
+    _path(request_id)
+    try:
+        return public_receipt(_read(request_id, key))
+    except FileNotFoundError:
+        raise BackupActionError("backup_receipt_missing", 404) from None
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
+        raise BackupActionError() from None
+
+
+def prepare(request_id, action, data, key, *, job_id=None):
+    path = _path(request_id)
+    if action not in ACTIONS:
+        raise BackupActionError("invalid_backup_action", 400)
+    with _locked():
+        intent = _signature({"action": action, "input": data, "job_id": job_id}, key, b"intent")
+        try:
+            row = _read(request_id, key)
+        except FileNotFoundError:
+            row = None
+        if row is not None:
+            if row["action"] != action or row["intent"] != intent:
+                raise BackupActionError("backup_request_conflict", 409)
+            return BackupContext(row, key), False
+        checked = _parents(create=True)
+        count = 0
+        if MAX_RECORDS <= 0:
+            raise BackupActionError("backup_receipts_full")
+        with os.scandir(path.parent) as entries:
+            for entry in entries:
+                count += 1
+                if count >= MAX_RECORDS:
+                    raise BackupActionError("backup_receipts_full")
+        for parent, identity in checked:
+            backup_commit._expect(parent, identity)
+        row = {"version": 1, "request_id": request_id, "action": action, "intent": intent,
+               "state": "prepared", "status": "unknown", "job_id": job_id, "code": "interrupted"}
+        _write(row, key)
+        return BackupContext(row, key), True
+
+
+def finish(context, status, code):
+    with _locked():
+        previous = _read(context.row["request_id"], context.key)
+        if previous != context.row or previous["state"] != "prepared":
+            raise BackupActionError("backup_receipt_frozen", 409)
+        row = {**previous, "state": "finished", "status": status, "code": code}
+        _write(row, context.key)
+        context.row = row

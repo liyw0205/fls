@@ -101,6 +101,16 @@ jobs:
           tests/test_script_workspace_lease.py
           tests/test_native_action_receipts.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
+      - name: Verify backup originals, direct cancellation and real archive compatibility
+        env:
+          PYTHONPATH: .
+          PYTHONUTF8: '1'
+        run: >-
+          python -m pytest -v --durations=10 -o faulthandler_timeout=60
+          tests/test_backup_action_receipts.py tests/test_native_backup_action_receipts.py
+          tests/test_backup_request_recovery.py tests/test_backup_file_recovery.py
+          tests/test_backup_cancel_recovery.py
+          -W error::pytest.PytestUnhandledThreadExceptionWarning
   time_configuration:
     name: ${{ matrix.os }} time and configuration transactions
     runs-on: ${{ matrix.os }}
