@@ -119,8 +119,8 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
             self.assertFalse((root / "data/script_directory_delete_requests").exists())
             self.assertEqual(app.test_client().get("/api/scripts/directory-delete/capabilities",
                                                    headers=self.headers).status_code, 404)
-            self.assertIn(app.test_client().post("/api/scripts/directory-delete", json={},
-                                                 headers=self.headers).status_code, (404, 405))
+            self.assertEqual(app.test_client().post("/api/scripts/directory-delete", json={},
+                                                   headers=self.headers).status_code, 400)
 
     def test_empty_directory_and_revision_changes_for_nested_content_names_and_task_references(self):
         with isolated_app() as (app, root):

@@ -249,10 +249,16 @@ def directory_job_operation(function=None, *, scripts=False):
     return guarded
 
 
-def start_directory_job(target, *, args=(), name, owner=None, scripts=False):
+def start_directory_job(target, *, args=(), name, owner=None, scripts=False, workspace_lease=None):
     # Reserve a separate worker lease before starting, while the request owns its lease.
     resources = ExitStack()
-    resources.enter_context(directory_job(scripts=scripts))
+    # An exclusive workspace lease is transferred, never reacquired as a shared lock.
+    resources.callback(release_process_lease, workspace_lease)
+    try:
+        resources.enter_context(directory_job(scripts=scripts))
+    except BaseException:
+        resources.close()
+        raise
 
     def run():
         try:

@@ -136,8 +136,9 @@ class _ScanBudget:
             raise ScriptDirectoryDeleteError("scope_too_large", 413)
 
 
-def _capture(relative, budget):
-    target = SCRIPT_DIR / relative
+def _capture(relative, budget, *, root=None):
+    root = SCRIPT_DIR if root is None else root
+    target = root / relative
     entries, ancestors = [], []
     initial_depth = len(Path(relative).parts) - 1
     if initial_depth > MAX_DEPTH:
@@ -146,9 +147,9 @@ def _capture(relative, budget):
     def walk(path, parent_fd, depth):
         info = path.lstat() if parent_fd is None else os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         directory = stat.S_ISDIR(info.st_mode)
-        budget.add(path.relative_to(SCRIPT_DIR).as_posix(), info, depth)
+        budget.add(path.relative_to(root).as_posix(), info, depth)
         with _open_checked(path, directory=directory, parent_fd=parent_fd) as (fd, opened):
-            row = {"path": path.relative_to(SCRIPT_DIR).as_posix(), "metadata": _metadata(opened)}
+            row = {"path": path.relative_to(root).as_posix(), "metadata": _metadata(opened)}
             entries.append(row)
             if directory:
                 with os.scandir(path if os.name == "nt" else fd) as children:
@@ -179,14 +180,14 @@ def _capture(relative, budget):
                 row["sha256"] = digest.hexdigest()
 
     with ExitStack() as stack:
-        parent_fd, info = stack.enter_context(_open_checked(SCRIPT_DIR, directory=True))
+        parent_fd, info = stack.enter_context(_open_checked(root, directory=True))
         ancestors.append({"path": "", "identity": _identity(info)})
-        current = SCRIPT_DIR
+        current = root
         for part in Path(relative).parts[:-1]:
             current /= part
             parent_fd, info = stack.enter_context(_open_checked(
                 current, directory=True, parent_fd=None if os.name == "nt" else parent_fd))
-            ancestors.append({"path": current.relative_to(SCRIPT_DIR).as_posix(), "identity": _identity(info)})
+            ancestors.append({"path": current.relative_to(root).as_posix(), "identity": _identity(info)})
         walk(target, None if os.name == "nt" else parent_fd, initial_depth)
     return {"ancestors": ancestors, "entries": entries}
 
@@ -320,7 +321,7 @@ def _assert_available(relative, references=()):
                 raise ScriptDirectoryDeleteError("script_job_conflict")
 
 
-def directory_delete_preview(relative):
+def capture_directory_delete_scope(relative):
     try:
         if (not isinstance(relative, str) or len(relative.encode("utf-8")) > MAX_RELATIVE_BYTES
                 or any(ord(char) < 32 for char in relative)):
@@ -355,7 +356,12 @@ def directory_delete_preview(relative):
             raise ScriptDirectoryDeleteError("preview_unavailable", 503) from None
         snapshot["reference_revision"] = reference_revision
         files = [row for row in snapshot["entries"] if row["metadata"][2] == stat.S_IFREG]
-        return {"path": relative, "kind": "directory", "revision": hashlib.sha256(_encoded(snapshot)).hexdigest(),
-                "total_entries": len(snapshot["entries"]), "file_count": len(files),
-                "directory_count": len(snapshot["entries"]) - len(files),
-                "size_bytes": sum(row["metadata"][4] for row in files), "references": references}
+        preview = {"path": relative, "kind": "directory", "revision": hashlib.sha256(_encoded(snapshot)).hexdigest(),
+                   "total_entries": len(snapshot["entries"]), "file_count": len(files),
+                   "directory_count": len(snapshot["entries"]) - len(files),
+                   "size_bytes": sum(row["metadata"][4] for row in files), "references": references}
+        return preview, snapshot
+
+
+def directory_delete_preview(relative):
+    return capture_directory_delete_scope(relative)[0]
