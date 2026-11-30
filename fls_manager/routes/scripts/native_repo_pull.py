@@ -10,12 +10,16 @@ import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urlparse
 
 from flask import request
 
 from . import bp
 from .helpers import build_repo_pull_command
+from .native_transfer_actions import recorded_transfer, transfer_context
+from ... import backup_commit
+from ...script_transfer_actions import TransferActionError, bind_job, finish, finish_worker, sync_staged_tree
 from ...directory_jobs import (
     DirectoryJobCancel, DirectoryJobLock, directory_job_operation,
     directory_job_rows, start_directory_job,
@@ -441,7 +445,7 @@ def _stop_process(process):
     process.stop()
 
 
-def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel):
+def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel, receipt=None):
     stage = _stage_name(job_id)
     stage_path = None
     process = None
@@ -450,6 +454,8 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
     created_stage = False
     stage_identity = None
     outcome = None
+    publish_attempted = False
+    original = ("unknown", "interrupted")
 
     try:
         if cancel.is_set():
@@ -553,6 +559,8 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
                 raise _RepoCloneFailed
         if head is None:
             raise _RepoCloneFailed
+        if receipt is not None:
+            sync_staged_tree(Path(clone_target))
         _update(
             job_id,
             status="publishing",
@@ -576,7 +584,11 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
                 raise _RepoPathChanged
             if _target_exists(target, parent_fd, target.name):
                 raise FileExistsError(target.name)
-            if os.name == "nt":
+            publish_attempted = True
+            if receipt is not None and os.name == "nt":
+                from ...script_rename import _move_no_replace
+                _move_no_replace(Path(clone_target), target, durable=True)
+            elif os.name == "nt":
                 os.rename(os.path.join(stage_path, "repo"), target)
             elif parent_fd is not None:
                 if not _renameat2_no_replace(f"{stage}/repo", target.name, parent_fd):
@@ -596,20 +608,33 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
             ):
                 _remove_entry(target, parent_fd, target.name, (staged.st_dev, staged.st_ino))
                 raise _RepoPathChanged
+            if receipt is not None:
+                backup_commit._sync_directory(target.parent)
+                if not _script_path_still_matches(SCRIPT_REPO_PULL_JOBS[job_id]["path"], target, parent_fd, parent_identity):
+                    raise _RepoPathChanged
             outcome = ("complete", "")
+            original = ("completed", "published")
     except _RepoCancelled:
         outcome = ("cancelled", "")
+        original = ("cancelled", "cancelled")
     except FileExistsError:
         outcome = ("failed", "target_exists")
+        original = ("failed", "target_exists")
     except _RepoPathChanged:
         outcome = ("failed", "path_changed")
+        original = ("failed", "path_changed")
     except _RepoCloneFailed:
         outcome = ("failed", "clone_failed")
+        original = ("failed", "clone_failed")
     except _RepoPersistenceError:
         outcome = ("failed", "job_persistence_failed")
+        original = ("unknown", "job_persistence_failed")
     except Exception:
         outcome = ("failed", "clone_failed")
+        original = ("failed", "clone_failed")
     finally:
+        if publish_attempted and original[0] != "completed":
+            original = ("unknown", "publish_unknown")
         try:
             if process is not None:
                 _stop_process(process)
@@ -620,8 +645,10 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
             if created_stage and target is not None:
                 if not _remove_entry(target, parent_fd, stage, stage_identity):
                     outcome = ("unknown", "cleanup_failed")
+                    original = ("unknown", "cleanup_failed")
         except Exception:
             outcome = ("unknown", "cleanup_failed")
+            original = ("unknown", "cleanup_failed")
         finally:
             if parent_fd is not None:
                 try:
@@ -631,7 +658,11 @@ def _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel
             with SCRIPT_REPO_PULL_LOCK:
                 SCRIPT_REPO_PULL_CANCEL.pop(job_id, None)
         if outcome is not None:
-            _finish_or_fail(job_id, target, None, *outcome)
+            saved = _finish_or_fail(job_id, target, None, *outcome)
+            if receipt is not None and saved is False:
+                original = ("unknown", "job_persistence_failed")
+        if receipt is not None:
+            finish_worker(receipt, *original)
 
 
 def _open_dir_at(target, parent_fd, name):
@@ -669,6 +700,8 @@ def _finish_or_fail(job_id, target, parent_fd, status, error_code):
         except Exception:
             if not published:
                 job.update(status="unknown", phase="unknown", error_code="job_persistence_failed")
+            return False
+        return True
 
 
 def _safe_repo_url(raw):
@@ -683,6 +716,7 @@ def _safe_repo_url(raw):
 
 @bp.route("/api/scripts/repo-pull", methods=["POST"])
 @directory_job_operation(scripts=True)
+@recorded_transfer("repo", "start")
 def api_script_repo_pull_submit():
     try:
         _ensure_loaded()
@@ -743,6 +777,14 @@ def api_script_repo_pull_submit():
                 os.close(parent_fd)
             return _error("仓库拉取作业过多，请等待当前作业结束", 429, "too_many_active_jobs")
         job_id = uuid.uuid4().hex
+        receipt = transfer_context()
+        if receipt is not None:
+            try:
+                bind_job(receipt, job_id)
+            except TransferActionError:
+                if parent_fd is not None:
+                    os.close(parent_fd)
+                raise
         job = {
             "id": job_id,
             "request_id": request_id,
@@ -779,7 +821,8 @@ def api_script_repo_pull_submit():
         try:
             start_directory_job(
                 _start_repo_worker,
-                args=(job_id, url, proxy_id, relative, target, parent_fd, parent_identity),
+                args=(job_id, url, proxy_id, relative, target, parent_fd, parent_identity)
+                    if receipt is None else (job_id, url, proxy_id, relative, target, parent_fd, parent_identity, receipt),
                 name=f"fls-repo-pull-{job_id[:8]}",
                 owner=owner,
                 scripts=True,
@@ -794,18 +837,21 @@ def api_script_repo_pull_submit():
                 _save_locked()
             except Exception:
                 job.update(status="unknown", phase="unknown", error_code="job_persistence_failed")
-            return _response({"ok": False, "job": _payload(job)}, 503)
+            return _response({"ok": False, "code": "worker_start_failed", "job": _payload(job)}, 503)
     return _response({"ok": True, "job": _payload(job)}, 202)
 
 
-def _start_repo_worker(job_id, url, proxy_id, relative, target, parent_fd, parent_identity):
+def _start_repo_worker(job_id, url, proxy_id, relative, target, parent_fd, parent_identity, receipt=None):
     with SCRIPT_REPO_PULL_LOCK:
         cancel = SCRIPT_REPO_PULL_CANCEL.get(job_id)
     if cancel is None:
         if parent_fd is not None:
             os.close(parent_fd)
         return
-    _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel)
+    if receipt is None:
+        _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel)
+    else:
+        _run_clone(job_id, url, proxy_id, target, parent_fd, parent_identity, cancel, receipt)
 
 
 @bp.route("/api/scripts/repo-pull/<job_id>")
@@ -846,6 +892,7 @@ def api_script_repo_pull_history():
 
 @bp.route("/api/scripts/repo-pull/<job_id>/cancel", methods=["POST"])
 @directory_job_operation
+@recorded_transfer("repo", "cancel")
 def api_script_repo_pull_cancel(job_id):
     try:
         _ensure_loaded()
@@ -857,6 +904,11 @@ def api_script_repo_pull_cancel(job_id):
         job = SCRIPT_REPO_PULL_JOBS.get(job_id)
         if job is None:
             return _error("作业不存在", 404, "not_found")
+        receipt = transfer_context()
+        if receipt is not None:
+            if receipt.row["request_id"] == job["request_id"]:
+                return _error("取消必须使用独立 request_id", 400, "invalid_request_id")
+            bind_job(receipt, job_id)
         if job.get("status") not in SCRIPT_REPO_PULL_ACTIVE:
             return _error("作业已结束，不能取消", 409, "not_cancellable")
         cancel = SCRIPT_REPO_PULL_CANCEL.get(job_id)
@@ -871,6 +923,8 @@ def api_script_repo_pull_cancel(job_id):
             return _error("取消状态无法保存，作业未取消", 503, "job_persistence_failed")
         if cancel is not None:
             cancel.set()
+        if receipt is not None:
+            finish(receipt, "accepted", "cancel_requested")
         return _response({"ok": True, "job": _payload(job)}, 202)
 
 

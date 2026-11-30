@@ -12,3 +12,4 @@ from . import native_pull
 from . import native_repo_pull
 from . import native_import
 from . import native_directory_delete
+from . import native_transfer_actions

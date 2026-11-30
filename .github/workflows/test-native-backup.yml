@@ -92,6 +92,7 @@ jobs:
           tests/test_native_notify_receipts.py tests/test_native_notify_delivery_receipts.py
           tests/test_native_task_save_receipts.py tests/test_native_script_file_receipts.py
           tests/test_native_script_rename_receipts.py
+          tests/test_script_transfer_receipts.py tests/test_native_script_transfer_receipts.py
           tests/test_native_script_directory_delete.py
           tests/test_script_directory_delete_records.py
           tests/test_script_directory_delete_transaction.py

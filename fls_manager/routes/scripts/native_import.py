@@ -15,7 +15,10 @@ from flask import jsonify, request
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import bp
-from .native_pull import SCRIPT_PULL_ID_RE, _renameat2_no_replace
+from .native_pull import SCRIPT_PULL_ID_RE, _renameat2_no_replace, _script_path_still_matches
+from .native_transfer_actions import recorded_transfer, transfer_context
+from ... import backup_commit
+from ...script_transfer_actions import bind_job, finish, finish_worker
 from ...directory_jobs import (
     DirectoryJobCancel, DirectoryJobLock, directory_job_operation,
     directory_job_rows, start_directory_job,
@@ -536,7 +539,18 @@ def _copy_upload(source, target, cancel, on_progress):
     return total, digest.hexdigest()
 
 
-def _run_import(job_id):
+def _verify_original_publish(snapshot, target, parent_fd, parent_identity, staged_identity):
+    published = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False) if parent_fd is not None else target.lstat()
+    if ((published.st_dev, published.st_ino, stat.S_IFMT(published.st_mode)) !=
+            (staged_identity["device"], staged_identity["inode"], staged_identity["kind"])
+            or not _script_path_still_matches(snapshot["path"], target, parent_fd, parent_identity)):
+        raise ValueError("published import identity changed")
+    backup_commit._sync_directory(target.parent)
+    if not _script_path_still_matches(snapshot["path"], target, parent_fd, parent_identity):
+        raise ValueError("published import parent changed")
+
+
+def _run_import(job_id, receipt=None):
     with SCRIPT_IMPORT_LOCK:
         job = SCRIPT_IMPORT_JOBS.get(job_id)
         cancel = SCRIPT_IMPORT_CANCEL.get(job_id)
@@ -547,6 +561,8 @@ def _run_import(job_id):
     parent_fd = None
     staged = None
     terminal = None
+    publish_attempted = False
+    original = ("unknown", "interrupted")
     try:
         target = script_file_target(snapshot["path"])
         if cancel.is_set():
@@ -576,7 +592,18 @@ def _run_import(job_id):
                 _save_locked()
             if not _parent_matches(target, parent_fd, parent_identity):
                 raise ValueError("目标目录已变化")
-            _publish_file_no_replace(staged, target, parent_fd)
+            if receipt is not None:
+                if not _script_path_still_matches(snapshot["path"], target, parent_fd, parent_identity):
+                    raise ValueError("import parent changed")
+                staged_identity = backup_commit._identity(staged)
+            publish_attempted = True
+            if receipt is not None and os.name == "nt":
+                from ...script_rename import _move_no_replace
+                _move_no_replace(staged, target, durable=True)
+            else:
+                _publish_file_no_replace(staged, target, parent_fd)
+            if receipt is not None:
+                _verify_original_publish(snapshot, target, parent_fd, parent_identity, staged_identity)
             terminal = dict(status="complete", phase="complete", processed_bytes=total, error_code="")
         else:
             target, parent_fd, parent_identity = _open_parent(snapshot["path"])
@@ -611,31 +638,52 @@ def _run_import(job_id):
                 _save_locked()
             if not _parent_matches(target, parent_fd, parent_identity):
                 raise ValueError("目标目录已变化")
-            _publish_directory_no_replace(
-                payload_dir,
-                f"{_stage_name(job_id)}/payload",
-                target,
-                parent_fd,
-            )
+            if receipt is not None:
+                backup_commit._sync_tree(payload_dir)
+                if not _script_path_still_matches(snapshot["path"], target, parent_fd, parent_identity):
+                    raise ValueError("import parent changed")
+                staged_identity = backup_commit._identity(payload_dir)
+            publish_attempted = True
+            if receipt is not None and os.name == "nt":
+                from ...script_rename import _move_no_replace
+                _move_no_replace(payload_dir, target, durable=True)
+            else:
+                _publish_directory_no_replace(
+                    payload_dir,
+                    f"{_stage_name(job_id)}/payload",
+                    target,
+                    parent_fd,
+                )
+            if receipt is not None:
+                _verify_original_publish(snapshot, target, parent_fd, parent_identity, staged_identity)
             terminal = dict(
                 status="complete", phase="complete", processed_bytes=total_bytes,
                 total_files=total_files, error_code="",
             )
+        original = ("completed", "published")
     except _ImportCancelled:
         terminal = dict(status="cancelled", phase="cancelled", error_code="cancelled")
+        original = ("cancelled", "cancelled")
     except _ImportTooLarge:
         terminal = dict(status="failed", phase="failed", error_code="too_large")
+        original = ("failed", "too_large")
     except FileExistsError:
         terminal = dict(status="failed", phase="failed", error_code="target_exists")
+        original = ("failed", "target_exists")
     except Exception:
         terminal = dict(status="failed", phase="failed", error_code="import_failed")
+        original = ("failed", "import_failed")
     finally:
+        if publish_attempted and original[0] != "completed":
+            original = ("unknown", "publish_unknown")
         try:
             _upload_path(job_id).unlink(missing_ok=True)
         except OSError:
-            pass
+            original = ("unknown", "cleanup_failed")
         if target is not None:
             _remove_stage(target, parent_fd, job_id)
+            if receipt is not None and os.path.lexists(target.parent / _stage_name(job_id)):
+                original = ("unknown", "cleanup_failed")
         if parent_fd is not None:
             try:
                 os.close(parent_fd)
@@ -650,10 +698,14 @@ def _run_import(job_id):
                     SCRIPT_IMPORT_JOBS[job_id].update(
                         status="unknown", phase="unknown", error_code="job_persistence_failed",
                     )
+                    original = ("unknown", "job_persistence_failed")
+        if receipt is not None:
+            finish_worker(receipt, *original)
 
 
 @bp.route("/api/scripts/import", methods=["POST"])
 @directory_job_operation(scripts=True)
+@recorded_transfer("import", "start", multipart=True)
 def api_script_import_submit():
     try:
         _ensure_loaded()
@@ -667,7 +719,9 @@ def api_script_import_submit():
         files = request.files.getlist("file")
         if len(files) != 1 or len(request.files) != 1:
             return _error("每次只能上传一个文件", 400, "invalid_file_count")
-        if set(request.form.keys()) != {"request_id", "path"}:
+        receipt = transfer_context()
+        expected = {"request_id", "path", "record_result"} if receipt is not None else {"request_id", "path"}
+        if set(request.form.keys()) != expected:
             return _error("导入请求字段无效", 400, "invalid_fields")
         request_ids = request.form.getlist("request_id")
         paths = request.form.getlist("path")
@@ -697,6 +751,8 @@ def api_script_import_submit():
         return _error("目标路径无效或不安全", 400, "invalid_path")
 
     upload_id = uuid.uuid4().hex
+    if receipt is not None:
+        bind_job(receipt, upload_id)
     staged_upload = _upload_path(upload_id)
     try:
         upload_owner = SCRIPT_IMPORT_LOCK.claim(upload_id)
@@ -779,7 +835,7 @@ def api_script_import_submit():
             try:
                 start_directory_job(
                     _run_import,
-                    args=(job_id,),
+                    args=(job_id,) if receipt is None else (job_id, receipt),
                     name=f"fls-script-import-{job_id[:8]}",
                     owner=owner,
                     scripts=True,
@@ -791,7 +847,7 @@ def api_script_import_submit():
                     _save_locked()
                 except Exception:
                     job.update(status="unknown", phase="unknown", error_code="job_persistence_failed")
-                return _response({"ok": False, "job": _payload(job)}, 503)
+                return _response({"ok": False, "code": "worker_start_failed", "job": _payload(job)}, 503)
         cleanup.pop_all()
         return _response({"ok": True, "job": _payload(job)}, 202)
 
@@ -830,6 +886,7 @@ def api_script_import_history():
 
 @bp.route("/api/scripts/import/<job_id>/cancel", methods=["POST"])
 @directory_job_operation
+@recorded_transfer("import", "cancel")
 def api_script_import_cancel(job_id):
     try:
         _ensure_loaded()
@@ -841,6 +898,11 @@ def api_script_import_cancel(job_id):
         job = SCRIPT_IMPORT_JOBS.get(job_id)
         if job is None:
             return _error("作业不存在", 404, "not_found")
+        receipt = transfer_context()
+        if receipt is not None:
+            if receipt.row["request_id"] == job["request_id"]:
+                return _error("取消必须使用独立 request_id", 400, "invalid_request_id")
+            bind_job(receipt, job_id)
         if job.get("status") not in ("pending", "processing"):
             return _error("作业已进入发布或结束阶段，不能取消", 409, "not_cancellable")
         cancel = SCRIPT_IMPORT_CANCEL.get(job_id)
@@ -853,4 +915,6 @@ def api_script_import_cancel(job_id):
             return _error("取消状态无法保存，作业未取消", 503, "job_persistence_failed")
         if cancel is not None:
             cancel.set()
+        if receipt is not None:
+            finish(receipt, "accepted", "cancel_requested")
         return _response({"ok": True, "job": _payload(job)}, 202)

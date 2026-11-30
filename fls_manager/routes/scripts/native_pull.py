@@ -13,6 +13,9 @@ from flask import jsonify, request
 
 from . import bp
 from .helpers import requests
+from .native_transfer_actions import recorded_transfer, transfer_context
+from ... import backup_commit
+from ...script_transfer_actions import bind_job, finish, finish_worker
 from ...directory_jobs import (
     DirectoryJobCancel, DirectoryJobLock, directory_job_operation,
     directory_job_rows, start_directory_job,
@@ -405,7 +408,7 @@ def _unlink_published_if_same(target, parent_fd, name, identity):
         pass
 
 
-def _run_pull(job_id, url, proxy_id):
+def _run_pull(job_id, url, proxy_id, receipt=None):
     with SCRIPT_PULL_LOCK:
         cancel = SCRIPT_PULL_CANCEL.get(job_id)
         job = SCRIPT_PULL_JOBS.get(job_id)
@@ -419,6 +422,8 @@ def _run_pull(job_id, url, proxy_id):
     temp_name = _temp_name(job_id)
     target_name = None
     temp_created = False
+    publish_attempted = False
+    original = ("unknown", "interrupted")
     try:
         try:
             target, parent_fd, target_name, parent_identity = _open_script_parent(job["path"])
@@ -493,7 +498,12 @@ def _run_pull(job_id, url, proxy_id):
                 raise _PullCancelled
             if not _script_path_still_matches(job["path"], target, parent_fd, parent_identity):
                 raise _PullPathChanged
-            _publish_no_replace(target, parent_fd, temp_name, target_name)
+            publish_attempted = True
+            if receipt is not None and os.name == "nt":
+                from ...script_rename import _move_no_replace
+                _move_no_replace(target.with_name(temp_name), target, durable=True)
+            else:
+                _publish_no_replace(target, parent_fd, temp_name, target_name)
             temp_created = False
             try:
                 if parent_fd is not None:
@@ -512,6 +522,10 @@ def _run_pull(job_id, url, proxy_id):
             ):
                 _unlink_published_if_same(target, parent_fd, target_name, target_identity)
                 raise _PullPathChanged
+            if receipt is not None:
+                backup_commit._sync_directory(target.parent)
+                if not _script_path_still_matches(job["path"], target, parent_fd, parent_identity):
+                    raise _PullPathChanged
             current = SCRIPT_PULL_JOBS[job_id]
             current.update(status="complete", error_code="", total_bytes=total, downloaded_bytes=downloaded)
             current["updated_at"] = now_str()
@@ -519,17 +533,24 @@ def _run_pull(job_id, url, proxy_id):
                 _save_locked()
             except Exception as exc:
                 raise _PullPersistenceError from exc
+            original = ("completed", "published")
     except _PullCancelled:
+        original = ("cancelled", "cancelled") if not publish_attempted else ("unknown", "publish_unknown")
         _finish_or_fail(job_id, target, "cancelled", "", parent_fd=parent_fd, temp_name=temp_name)
     except _PullTooLarge:
+        original = ("failed", "too_large")
         _finish_or_fail(job_id, target, "failed", "too_large", parent_fd=parent_fd, temp_name=temp_name)
     except FileExistsError:
+        original = ("unknown", "publish_unknown") if publish_attempted else ("failed", "target_exists")
         _finish_or_fail(job_id, target, "failed", "target_exists", parent_fd=parent_fd, temp_name=temp_name)
     except _PullPathChanged:
+        original = ("unknown", "publish_unknown") if publish_attempted else ("failed", "path_changed")
         _finish_or_fail(job_id, target, "failed", "path_changed", parent_fd=parent_fd, temp_name=temp_name)
     except _PullPersistenceError:
+        original = ("unknown", "job_persistence_failed")
         _finish_or_fail(job_id, target, "failed", "job_persistence_failed", parent_fd=parent_fd, temp_name=temp_name)
     except Exception:
+        original = ("unknown", "publish_unknown") if publish_attempted else ("failed", "download_failed")
         _finish_or_fail(job_id, target, "failed", "download_failed", parent_fd=parent_fd, temp_name=temp_name)
     finally:
         if temp_created and target is not None:
@@ -546,6 +567,12 @@ def _run_pull(job_id, url, proxy_id):
                 pass
         with SCRIPT_PULL_LOCK:
             SCRIPT_PULL_CANCEL.pop(job_id, None)
+        if receipt is not None:
+            # Only this worker's direct evidence may finish the original request.
+            # Historical target matching above is deliberately not consulted here.
+            if temp_created and target is not None and os.path.lexists(target.with_name(temp_name)):
+                original = ("unknown", "cleanup_failed")
+            finish_worker(receipt, *original)
 
 
 def _finish_or_fail(job_id, target, status, error_code, *, parent_fd=None, temp_name=None):
@@ -609,6 +636,7 @@ def _request_fingerprint(url, path, proxy_id):
 
 @bp.route("/api/scripts/pull", methods=["POST"])
 @directory_job_operation(scripts=True)
+@recorded_transfer("file", "start")
 def api_script_pull_submit():
     try:
         _ensure_loaded()
@@ -669,6 +697,9 @@ def api_script_pull_submit():
             return _error("脚本拉取作业过多，请等待当前作业结束", 429, "too_many_active_jobs")
 
         job_id = uuid.uuid4().hex
+        receipt = transfer_context()
+        if receipt is not None:
+            bind_job(receipt, job_id)
         job = {
             "id": job_id,
             "request_id": request_id,
@@ -700,7 +731,7 @@ def api_script_pull_submit():
         try:
             start_directory_job(
                 _run_pull,
-                args=(job_id, url, proxy_id),
+                args=(job_id, url, proxy_id) if receipt is None else (job_id, url, proxy_id, receipt),
                 name=f"fls-script-pull-{job_id[:8]}",
                 owner=owner,
                 scripts=True,
@@ -713,7 +744,7 @@ def api_script_pull_submit():
                 _save_locked()
             except Exception:
                 job.update(status="unknown", error_code="job_persistence_failed")
-            return _response({"ok": False, "job": _payload(job)}, 503)
+            return _response({"ok": False, "code": "worker_start_failed", "job": _payload(job)}, 503)
     return _response({"ok": True, "job": _payload(job)}, 202)
 
 
@@ -776,6 +807,7 @@ def api_script_pull_options():
 
 @bp.route("/api/scripts/pull/<job_id>/cancel", methods=["POST"])
 @directory_job_operation
+@recorded_transfer("file", "cancel")
 def api_script_pull_cancel(job_id):
     try:
         _ensure_loaded()
@@ -787,6 +819,11 @@ def api_script_pull_cancel(job_id):
         job = SCRIPT_PULL_JOBS.get(job_id)
         if job is None:
             return _error("作业不存在", 404, "not_found")
+        receipt = transfer_context()
+        if receipt is not None:
+            if receipt.row["request_id"] == job["request_id"]:
+                return _error("取消必须使用独立 request_id", 400, "invalid_request_id")
+            bind_job(receipt, job_id)
         if job.get("status") not in SCRIPT_PULL_ACTIVE:
             return _error("作业已结束，不能取消", 409, "not_cancellable")
         cancel = SCRIPT_PULL_CANCEL.get(job_id)
@@ -800,4 +837,6 @@ def api_script_pull_cancel(job_id):
             return _error("取消状态无法保存，作业未取消", 503, "job_persistence_failed")
         if cancel is not None:
             cancel.set()
+        if receipt is not None:
+            finish(receipt, "accepted", "cancel_requested")
         return _response({"ok": True, "job": _payload(job)}, 202)
