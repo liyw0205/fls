@@ -1,5 +1,6 @@
 """Supervise file-job commands independently of the panel process lifetime."""
 
+import errno
 import json
 import os
 import signal
@@ -283,6 +284,7 @@ def _supervise(result_path):
             for fd in inherited:
                 os.close(fd)
             # An orphaned supervisor must close inherited logs before restore can proceed.
+            output_fds = {stream.fileno() for stream in (sys.stdout, sys.stderr) if not stream.closed}
             for stream in (sys.stdout, sys.stderr):
                 while not stream.closed:
                     try:
@@ -290,6 +292,16 @@ def _supervise(result_path):
                     except (OSError, ValueError):
                         if not stream.closed:
                             time.sleep(0.05)
+            # Python standard streams use closefd=False; closing the wrapper leaves its OS handle open.
+            for fd in output_fds:
+                while True:
+                    try:
+                        os.close(fd)
+                    except OSError as exc:
+                        if exc.errno != errno.EBADF:
+                            time.sleep(0.05)
+                            continue
+                    break
             for log_lease in reversed(log_leases):
                 release_process_lease(log_lease)
             for admission in reversed(admission_leases):

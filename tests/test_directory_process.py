@@ -40,6 +40,80 @@ class DirectoryProcessTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(process_exited(pid), f"process {pid} did not exit")
 
+    def test_supervisor_closes_os_log_descriptors_before_releasing_any_lease(self):
+        with isolated_app() as (_, base):
+            from fls_manager import directory_process
+            from fls_manager.backup_lease import release_process_lease, try_process_lease
+            from fls_manager.directory_jobs import directory_job
+            from fls_manager.log_access import open_log_file
+            from fls_manager.script_workspace import script_workspace, script_workspace_lease_path
+
+            audit, release = base / "output-descriptors.json", base / "release-supervisor"
+            module_path = str(Path(directory_process.__file__).resolve())
+            supervisor = (
+                "import errno,json,os,pathlib,sys,time\n"
+                "from fls_manager import directory_process as guard\n"
+                "original=guard.release_process_lease\n"
+                "observations=[]\n"
+                "def releasing(fd):\n"
+                " if fd is None:return original(fd)\n"
+                " snapshot=[]\n"
+                " for output in (1,2):\n"
+                "  try:os.fstat(output)\n"
+                "  except OSError as exc:snapshot.append(exc.errno==errno.EBADF)\n"
+                "  else:snapshot.append(False)\n"
+                " observations.append(snapshot)\n"
+                " return original(fd)\n"
+                "guard.release_process_lease=releasing\n"
+                "guard._supervise(pathlib.Path(sys.argv[1]))\n"
+                f"pathlib.Path({str(audit)!r}).write_text(json.dumps(observations))\n"
+                f"while not pathlib.Path({str(release)!r}).exists():time.sleep(0.01)\n"
+            )
+            popen = subprocess.Popen
+
+            def spawn(command, **kwargs):
+                if len(command) == 4 and command[2] == module_path:
+                    command = [sys.executable, "-u", "-c", supervisor, command[3]]
+                    kwargs["env"] = dict(kwargs["env"], PYTHONPATH=str(Path(module_path).parents[1]))
+                return popen(command, **kwargs)
+
+            log_path = base / "log" / "supervised-output.log"
+            log = open_log_file(log_path, "ab", buffering=0)
+            process = None
+            try:
+                with directory_job(scripts=True), patch.object(directory_process.subprocess, "Popen", side_effect=spawn):
+                    process = self.make_process(base, [sys.executable, "-u", "-c", "print('completed')"],
+                        stdout=log, stderr=subprocess.STDOUT,
+                        admission_lease_paths=[script_workspace_lease_path()])
+                    process.start()
+                log.close()
+                deadline = time.monotonic() + 10
+                while not audit.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(audit.exists(), "supervisor did not finish releasing its leases")
+                self.assertIsNone(process._process.poll(), "test must inspect the live supervisor")
+                observations = json.loads(audit.read_text())
+                self.assertEqual(len(observations), 3, observations)
+                self.assertEqual(observations, [[True, True]] * 3,
+                    "a released log/workspace/restore lease still protects an open OS log descriptor")
+                with script_workspace(exclusive=True):
+                    pass
+                for lease_path in (log.log_lease_path, base / ".backup_native_restore.lock"):
+                    lease = try_process_lease(lease_path)
+                    try:
+                        self.assertIsNotNone(lease)
+                    finally:
+                        release_process_lease(lease)
+                renamed = log_path.with_suffix(".closed")
+                log_path.rename(renamed)
+                self.assertEqual(renamed.read_bytes(), b"completed\r\n" if os.name == "nt" else b"completed\n")
+                renamed.unlink()
+            finally:
+                release.touch()
+                if process is not None:
+                    process.stop()
+                log.close()
+
     def test_head_probe_reads_output_after_reaping_children_that_inherit_stdout(self):
         with isolated_app() as (_, base):
             from fls_manager.routes.scripts import native_repo_pull as repo
