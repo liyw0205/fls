@@ -17,6 +17,7 @@ from ..utils import h, now_str, safe_name, get_back_url, prune_completed_records
 from ..logs import tail_file
 from ..log_access import open_log_file
 from ..install_process import InstallProcess
+from ..directory_jobs import directory_job_operation
 from ..install_records import (
     INSTALL_JOBS_LOCK,
     InstallHistoryLimitError,
@@ -1085,6 +1086,23 @@ def _installed_packages():
             packages.append({"name": name, "version": version or "未知"})
     packages.sort(key=lambda item: item["name"].casefold())
     return packages
+
+
+@bp.get("/api/deps/action-requests/<request_id>")
+@directory_job_operation
+def api_deps_action_result(request_id):
+    from flask import current_app
+    from ..environment_actions import EnvironmentActionError, original_result
+
+    try:
+        if request.args:
+            raise EnvironmentActionError("invalid_environment_query", 400)
+        payload, status = {"ok": True, "receipt": original_result(request_id, current_app.secret_key)}, 200
+    except EnvironmentActionError as exc:
+        payload, status = {"ok": False, "code": exc.code}, exc.status
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
 
 
 @bp.route("/api/deps/packages")
