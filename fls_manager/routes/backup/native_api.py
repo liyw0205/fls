@@ -1744,10 +1744,11 @@ def _restore_record_update(request_id, **changes):
 
 def _native_restore_payload(record):
     active_states = {"accepted", "extracting", "staging", "committing"}
-    active = record["state"] in active_states and (
-        record["request_id"] in RESTORE_ACTIVE or _restore_lease_matches(record, "restore")
-    )
+    active = record["request_id"] in RESTORE_ACTIVE or _restore_lease_matches(record, "restore")
     phase = record["state"]
+    # Durable directory outcomes precede cleanup; keep the wire state busy until its owner exits.
+    if active and phase not in active_states:
+        phase = "staging" if record["live_state_unchanged"] else "committing"
     interrupted_before_commit = not active and phase in ("accepted", "extracting", "staging")
     state = "failed" if interrupted_before_commit else phase if active or phase not in active_states else "unknown"
     scheduler_state = record["scheduler_state"]
@@ -2272,7 +2273,7 @@ def _run_native_restore(app, request_id, process_lease_fd=None):
             except Exception:
                 pass
             backup.end_restore_activity()
-        _release_process_lease(process_lease_fd)
+            _release_process_lease(process_lease_fd)
 
 
 RESTORE_SCHEDULER_ACTIVE = set()
@@ -2450,6 +2451,7 @@ def api_backup_native_recover_orphan_directory(request_id):
             fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
             if fd is None or request_id in RESTORE_ACTIVE:
                 return _error("restore_still_active", "恢复或后续处理仍在执行，请等待后查询", 409)
+            _mark_restore_lease(fd, request_id, "directory-maintenance-recovery")
             with directory_access(exclusive=True, recovery=True):
                 payload = _directory_maintenance_payload(request_id, active=False)
                 if payload is None:
@@ -2486,6 +2488,7 @@ def api_backup_native_finalize_orphan_directory(request_id):
             fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
             if fd is None or request_id in RESTORE_ACTIVE:
                 return _error("restore_still_active", "恢复或后续处理仍在执行，请等待后查询", 409)
+            _mark_restore_lease(fd, request_id, "directory-maintenance-finalization")
             with directory_access(exclusive=True, recovery=True):
                 payload = _directory_maintenance_payload(request_id, active=False)
                 if payload is None:
@@ -2568,6 +2571,7 @@ def _resolve_native_restore(request_id, body, *, action_context=None):
             process_lease_fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
             if process_lease_fd is None:
                 return _error("restore_still_active", "另一面板进程仍在执行恢复，不能人工确认结果", 409)
+            _mark_restore_lease(process_lease_fd, request_id, "restore-resolution")
             if backup_commit.pending(backup.BASE_DIR):
                 return _error("directory_recovery_required", "先恢复并核对持久记录中的目录现场", 409)
             record = _read_native_restore(request_id)
@@ -2630,6 +2634,7 @@ def _recover_native_directories(request_id, body, *, action_context=None):
             fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
             if fd is None or request_id in RESTORE_ACTIVE:
                 return _error("restore_still_active", "恢复仍在执行，请等待后查询原请求", 409)
+            _mark_restore_lease(fd, request_id, "directory-recovery")
             record = _read_native_restore(request_id)
             if record is None:
                 return _error("restore_not_found", "恢复请求不存在", 404)
