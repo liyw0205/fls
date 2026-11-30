@@ -49,8 +49,8 @@ def save_script_rename(record):
         write_json(SCRIPT_RENAME_FILE, [copy.deepcopy(record), *pending, *finished[:199]])
 
 
-def pending_script_rename(task_id=None, path=None, exclude_id=None, task=None):
-    for row in load_script_renames():
+def pending_script_rename(task_id=None, path=None, exclude_id=None, task=None, *, records=None):
+    for row in load_script_renames() if records is None else records:
         if row.get("status") in RENAME_TERMINAL or row.get("id") == exclude_id:
             continue
         if task_id is not None and any(update["id"] == task_id for update in row.get("updates", [])):

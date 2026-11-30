@@ -11,7 +11,7 @@ from pathlib import Path, PureWindowsPath
 
 from . import backup_commit, models
 from .action_receipts import _unique
-from .paths import DATA_DIR, SCRIPT_DIR, SCRIPT_DEBUG_RUNS_FILE
+from .paths import DATA_DIR, SCRIPT_DIR, SCRIPT_DEBUG_RUNS_FILE, SCRIPT_RENAME_FILE
 from .receipt_io import open_receipt
 from .script_files import script_file_target
 from .task_file_coordination import TASK_FILES_LOCK
@@ -279,11 +279,19 @@ def _overlaps(relative, other):
 
 
 def _assert_available(relative, references=()):
-    from .script_rename import pending_script_rename
+    from .script_rename import RENAME_TERMINAL, pending_script_rename
     from .task_runner import is_running
     from .routes.scripts.debug import SCRIPT_DEBUG_LOCK, SCRIPT_DEBUG_STATUSES, _debug_rows
 
-    if pending_script_rename(path=SCRIPT_DIR / relative):
+    renames = _history(SCRIPT_RENAME_FILE)
+    for row in renames:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", row["id"])):
+            raise ScriptDirectoryDeleteError("history_unavailable", 503)
+        if row.get("status") not in RENAME_TERMINAL:
+            for field in ("source", "destination"):
+                _overlaps(relative, row.get(field))
+    if pending_script_rename(path=SCRIPT_DIR / relative, records=renames):
         raise ScriptDirectoryDeleteError("recovery_required")
     if any(is_running(row["task_id"]) for row in references):
         raise ScriptDirectoryDeleteError("script_busy")

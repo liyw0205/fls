@@ -282,6 +282,35 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
                     self.assertEqual(response.json["code"], "history_unavailable")
                     self.assertEqual(SCRIPT_DEBUG_RUNS_FILE.read_bytes(), raw)
 
+    def test_rename_guard_history_is_bounded_and_duplicate_fields_are_rejected(self):
+        with isolated_app() as (app, root):
+            from fls_manager.paths import SCRIPT_RENAME_FILE
+
+            self.tree(root)
+            raw = b'[{"status":"prepared","source":"private","source":"elsewhere","destination":"other"}]'
+            SCRIPT_RENAME_FILE.write_bytes(raw)
+            result = self.preview(app)
+            self.assertEqual(result.status_code, 503, result.json)
+            self.assertEqual(SCRIPT_RENAME_FILE.read_bytes(), raw)
+            SCRIPT_RENAME_FILE.write_bytes(b"[]")
+            with patch("fls_manager.script_directory_delete.MAX_HISTORY_BYTES", 1):
+                result = self.preview(app)
+            self.assertEqual(result.status_code, 503, result.json)
+            self.assertEqual(SCRIPT_RENAME_FILE.read_bytes(), b"[]")
+            for row in ({"status": "prepared", "source": "private", "destination": "other"},
+                        {"id": "a" * 32, "status": "prepared", "source": "/private", "destination": "other"}):
+                with self.subTest(row=row):
+                    raw = json.dumps([row]).encode("utf-8")
+                    SCRIPT_RENAME_FILE.write_bytes(raw)
+                    result = self.preview(app)
+                    self.assertEqual(result.status_code, 503, result.json)
+                    self.assertEqual(SCRIPT_RENAME_FILE.read_bytes(), raw)
+            SCRIPT_RENAME_FILE.write_text(json.dumps([{"id": "a" * 32, "status": "prepared",
+                                                       "source": "private", "destination": "other"}]), encoding="utf-8")
+            result = self.preview(app)
+            self.assertEqual(result.status_code, 409, result.json)
+            self.assertEqual(result.json["code"], "recovery_required")
+
     def test_scope_and_reference_limits_reject_instead_of_returning_truncated_confirmation(self):
         cases = [("MAX_ENTRIES", 4), ("MAX_DEPTH", 0), ("MAX_BYTES", 6),
                  ("MAX_PATH_BYTES", 10), ("MAX_RELATIVE_BYTES", 20), ("MAX_SCAN_SECONDS", -1),
