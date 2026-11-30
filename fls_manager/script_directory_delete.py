@@ -268,7 +268,7 @@ def _history(path, *, max_rows=1000):
 
 def _overlaps(relative, other):
     if (not isinstance(other, str) or not other or len(other.encode("utf-8")) > MAX_RELATIVE_BYTES
-            or any(ord(char) < 32 for char in other) or Path(other).is_absolute()
+            or any(ord(char) < 32 for char in other) or other.startswith(("/", "\\")) or Path(other).is_absolute()
             or PureWindowsPath(other).drive or ".." in other.replace("\\", "/").split("/")
             or Path(other).as_posix() != other):
         raise ScriptDirectoryDeleteError("history_unavailable", 503)

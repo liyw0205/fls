@@ -3,6 +3,7 @@ import os
 import subprocess
 import unittest
 from contextlib import ExitStack
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -52,6 +53,15 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
             with patch.object(service.os, "name", "nt"):
                 self.assertEqual(service._metadata(path_info), service._metadata(fd_info))
                 self.assertNotEqual(service._metadata(readonly), service._metadata(fd_info))
+
+    def test_windows_drive_relative_rooted_history_is_invalid_even_without_an_absolute_drive(self):
+        with isolated_app() as (_app, _root):
+            from fls_manager import script_directory_delete as service
+
+            with patch.object(service, "Path", PureWindowsPath):
+                with self.assertRaises(service.ScriptDirectoryDeleteError) as error:
+                    service._overlaps("private", "/private/one.py")
+            self.assertEqual((error.exception.code, error.exception.status), ("history_unavailable", 503))
 
     @unittest.skipUnless(os.name == "nt", "Windows filename inferred permissions")
     def test_windows_executable_extensions_and_readonly_files_preview_without_false_conflicts(self):
