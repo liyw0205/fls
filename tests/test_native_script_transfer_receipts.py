@@ -2,6 +2,7 @@ import threading
 import time
 import unittest
 import io
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -61,9 +62,12 @@ class NativeScriptTransferReceiptTests(unittest.TestCase):
         for failure in ("prepared", "bound", "published", "sync", "finished"):
             with self.subTest(failure=failure), isolated_app() as (app, root):
                 from fls_manager import backup_commit, script_transfer_actions as actions
+                from fls_manager import script_rename
                 from fls_manager.routes.scripts import native_pull
                 client = app.test_client()
-                original_write, original_publish, original_sync = actions._write, native_pull._publish_no_replace, backup_commit._sync_directory
+                publish_module = script_rename if os.name == "nt" else native_pull
+                publish_name = "_move_no_replace" if os.name == "nt" else "_publish_no_replace"
+                original_write, original_publish, original_sync = actions._write, getattr(publish_module, publish_name), backup_commit._sync_directory
                 finished = threading.Event()
                 network = Mock(return_value=FakeResponse([b"ok"], 2))
 
@@ -93,7 +97,7 @@ class NativeScriptTransferReceiptTests(unittest.TestCase):
                         finished.set()
 
                 with patch.object(actions, "_write", side_effect=write), \
-                        patch.object(native_pull, "_publish_no_replace", side_effect=publish), \
+                        patch.object(publish_module, publish_name, side_effect=publish) as publisher, \
                         patch.object(backup_commit, "_sync_directory", side_effect=sync), \
                         patch.object(native_pull, "requests", SimpleNamespace(get=network)), \
                         patch.object(native_pull, "_run_pull", side_effect=worker):
@@ -104,6 +108,7 @@ class NativeScriptTransferReceiptTests(unittest.TestCase):
                     else:
                         self.assertEqual(result.status_code, 202, result.json)
                         self.assertTrue(finished.wait(4))
+                    self.assertEqual(publisher.call_count, int(failure not in ("prepared", "bound")))
                 if failure == "prepared":
                     self.assertEqual(client.get("/api/scripts/transfer-action-requests/" + self.request_id,
                                                 headers=self.headers(app)).status_code, 404)
