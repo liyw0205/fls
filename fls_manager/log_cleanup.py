@@ -14,6 +14,7 @@ from contextlib import contextmanager
 
 from flask import current_app
 
+from . import log_cleanup_actions
 from .backup_lease import release_process_lease, try_process_lease
 from .log_access import (
     LogFileBusy, delete_log_file, file_version, log_directory_version,
@@ -194,7 +195,7 @@ def _transaction():
         if fd is None:
             raise CleanupError("另一个日志清理操作正在处理，请查询原请求或稍后预检查", "cleanup_busy", 409)
         yield
-    except CleanupError:
+    except (CleanupError, log_cleanup_actions.CleanupActionError):
         raise
     except (OSError, ValueError, RuntimeError) as exc:
         raise CleanupError("日志清理存储暂不可用，请查询原请求") from exc
@@ -336,7 +337,7 @@ def get_cleanup_request(request_id):
                                              "counts": dict.fromkeys(RESULTS, 0)}
 
 
-def execute_cleanup(request_id, preview_id, digest):
+def execute_cleanup(request_id, preview_id, digest, *, action_context=None):
     if not valid_id(request_id) or not valid_id(preview_id) or not valid_version(digest):
         _invalid("日志清理请求身份无效")
     with _transaction():
@@ -354,8 +355,10 @@ def execute_cleanup(request_id, preview_id, digest):
         row = {"request_id": request_id, "preview_id": preview_id, "digest": digest,
                "created_at": time.time(), "directory_version": preview["directory_version"],
                "reconciled": False, "items": [{**item, "status": "pending"} for item in preview["items"]]}
+        if action_context is not None:
+            log_cleanup_actions.initialize(action_context, len(row["items"]))
         _write("request", row)
-        for item in row["items"]:
+        for index, item in enumerate(row["items"]):
             def prepare():
                 item["status"] = "deleting"
                 try:
@@ -365,18 +368,28 @@ def execute_cleanup(request_id, preview_id, digest):
 
             status, _, _ = delete_log_file(LOG_DIR / item["filename"], item["version"], prepare=prepare,
                                           expected_directory=row["directory_version"])
+            if action_context is not None:
+                log_cleanup_actions.record(action_context, index, status)
             item["status"] = status
             _write("request", row)
+        if action_context is not None:
+            log_cleanup_actions.finish(action_context)
         return _request_payload(row)
 
 
-def reconcile_cleanup(request_id):
+def reconcile_cleanup(request_id, *, action_context=None):
     with _transaction():
         row = _read("request", request_id)
         if row is None:
+            if action_context is not None:
+                raise CleanupError("日志清理记录不存在", "cleanup_request_missing", 404)
             return get_cleanup_request(request_id)
-        for item in row["items"]:
+        if action_context is not None:
+            log_cleanup_actions.initialize(action_context, len(row["items"]))
+        for index, item in enumerate(row["items"]):
             if item["status"] not in ("pending", "deleting", "unknown"):
+                if action_context is not None:
+                    log_cleanup_actions.record(action_context, index, "skipped")
                 continue
             item["status"] = "unknown"
             try:
@@ -389,6 +402,10 @@ def reconcile_cleanup(request_id):
                 item["status"] = "missing"
             except (LogFileBusy, OSError, ValueError):
                 pass
+            if action_context is not None:
+                log_cleanup_actions.record(action_context, index, item["status"])
         row["reconciled"] = True
         _write("request", row)
+        if action_context is not None:
+            log_cleanup_actions.finish(action_context)
         return _request_payload(row)

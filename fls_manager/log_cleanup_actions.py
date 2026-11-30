@@ -23,6 +23,7 @@ MAX_RECORDS = 4096
 MAX_RECORD_BYTES = 16 * 1024
 MAX_ITEMS = 200
 ACTIONS = ("delete", "reconcile")
+_REJECTED = ("invalid_request", "preview_expired", "preview_mismatch", "not_found", "busy")
 _RESULTS = {"delete": ("deleted", "missing", "busy", "conflict", "failed", "unknown"),
             "reconcile": ("missing", "conflict", "unknown", "skipped")}
 _FIELDS = {"version", "request_id", "action", "intent", "state", "status", "cleanup_id", "code", "items"}
@@ -77,6 +78,9 @@ def _validate(row):
             or any(item is not None and item not in _RESULTS[action] for item in items)):
         raise ValueError("invalid cleanup evidence")
     if row["state"] == "prepared" and row["status"] == "unknown" and row["code"] == "interrupted":
+        return
+    if (row["state"] == "finished" and row["status"] == "rejected"
+            and row["code"] in _REJECTED and items is None):
         return
     if (row["state"] == "finished" and items is not None and None not in items
             and (row["status"], row["code"]) == _outcome(action, items)):
@@ -229,7 +233,9 @@ def prepare(request_id, action, data, key):
             for entry in entries:
                 count += 1
                 if count >= MAX_RECORDS:
-                    raise CleanupActionError("cleanup_receipts_full")
+                    break
+        if count >= MAX_RECORDS:
+            raise CleanupActionError("cleanup_receipts_full")
         for parent, identity in checked:
             backup_commit._expect(parent, identity)
         row = {"version": 1, "request_id": request_id, "action": action, "intent": intent,
@@ -279,3 +285,9 @@ def finish(context):
         raise CleanupActionError("incomplete_cleanup_evidence", 409)
     status, code = _outcome(context.row["action"], items)
     _change(context, state="finished", status=status, code=code)
+
+
+def reject(context, code):
+    if context.row["items"] is not None or code not in _REJECTED:
+        raise CleanupActionError("invalid_cleanup_rejection", 409)
+    _change(context, state="finished", status="rejected", code=code)

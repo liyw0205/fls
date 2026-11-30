@@ -38,6 +38,42 @@ def _failure(error):
     return _response({"ok": False, "code": error.code, "msg": str(error)}, error.status)
 
 
+def _recorded_cleanup(action, body, cleanup_id=None):
+    context = None
+    try:
+        allowed = {"request_id", "record_result"}
+        if action == "delete":
+            allowed |= {"preview_id", "digest"}
+        if (set(body) != allowed or body["record_result"] is not True or request.args
+                or not log_cleanup_actions.valid_id(request.headers.get("X-FLS-Installation"))
+                or not log_cleanup_actions.valid_id(body.get("request_id"))
+                or action == "delete" and (not log_cleanup.valid_id(body["preview_id"])
+                                          or not log_cleanup.valid_version(body["digest"]))
+                or action == "reconcile" and (not log_cleanup.valid_id(cleanup_id) or cleanup_id == body["request_id"])):
+            raise log_cleanup_actions.CleanupActionError("invalid_cleanup_body", 400)
+        context, created = log_cleanup_actions.prepare(body["request_id"], action,
+            {"body": body, "cleanup_id": cleanup_id}, current_app.secret_key)
+        if created:
+            log_cleanup_actions.bind(context, body["request_id"] if action == "delete" else cleanup_id)
+            if action == "delete":
+                log_cleanup.execute_cleanup(body["request_id"], body["preview_id"], body["digest"], action_context=context)
+            else:
+                log_cleanup.reconcile_cleanup(cleanup_id, action_context=context)
+        return _response({"ok": True, "receipt": log_cleanup_actions.public_receipt(context.row)})
+    except (log_cleanup.CleanupError, log_cleanup_actions.CleanupActionError) as exc:
+        if context is not None and context.row["items"] is None:
+            rejected = {"invalid_cleanup": "invalid_request", "preview_expired": "preview_expired",
+                        "preview_mismatch": "preview_mismatch", "request_mismatch": "invalid_request",
+                        "cleanup_request_missing": "not_found", "cleanup_busy": "busy"}.get(exc.code)
+            if rejected is not None:
+                try:
+                    log_cleanup_actions.reject(context, rejected)
+                except log_cleanup_actions.CleanupActionError as failure:
+                    exc = failure
+        return _response({"ok": False, "code": exc.code,
+                          **({"receipt": log_cleanup_actions.public_receipt(context.row)} if context is not None else {})}, exc.status)
+
+
 @bp.route("/api/logs/cleanup/capabilities")
 def api_log_cleanup_capabilities():
     return _response({"ok": True, "capabilities": {
@@ -61,6 +97,8 @@ def api_log_cleanup_preview():
 def api_log_cleanup():
     try:
         body = _body()
+        if "record_result" in body:
+            return _recorded_cleanup("delete", body)
         if set(body) != {"request_id", "preview_id", "digest"}:
             raise log_cleanup.CleanupError("清理请求字段无效", "invalid_cleanup", 400)
         result = log_cleanup.execute_cleanup(body["request_id"], body["preview_id"], body["digest"])
@@ -92,7 +130,10 @@ def api_log_cleanup_original_result(request_id):
 @directory_job_operation
 def api_log_cleanup_reconcile(request_id):
     try:
-        if _body():
+        body = _body()
+        if "record_result" in body:
+            return _recorded_cleanup("reconcile", body, request_id)
+        if body:
             raise log_cleanup.CleanupError("核对请求字段无效", "invalid_cleanup", 400)
         return _response({"ok": True, "request": log_cleanup.reconcile_cleanup(request_id)})
     except log_cleanup.CleanupError as exc:
