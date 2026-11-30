@@ -82,6 +82,17 @@ def api_log_cleanup_capabilities():
     }})
 
 
+@bp.get("/api/logs/cleanup/action-capabilities")
+@directory_job_operation
+def api_log_cleanup_action_capabilities():
+    if request.args:
+        return _response({"ok": False, "code": "invalid_cleanup_query"}, 400)
+    return _response({"ok": True, "capabilities": {
+        "version": 1, "original_results": True, "actions": list(log_cleanup_actions.ACTIONS),
+        "max_records": log_cleanup_actions.MAX_RECORDS, "max_record_bytes": log_cleanup_actions.MAX_RECORD_BYTES,
+        "max_items": log_cleanup_actions.MAX_ITEMS, "automatic_expiry": False}})
+
+
 @bp.route("/api/logs/cleanup/preview", methods=["POST"])
 @directory_job_operation
 def api_log_cleanup_preview():

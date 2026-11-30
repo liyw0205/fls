@@ -367,3 +367,37 @@ class NativeLogCleanupReceiptTests(unittest.TestCase):
                 self.assertEqual(self.original(app)["counts"]["unknown"], 2)
                 self.assertEqual(app.test_client().post("/api/logs/cleanup", json=body, headers=self.write_headers(app)).status_code, 200)
                 self.assertTrue(all(path.exists() for path in paths))
+
+    def test_action_capabilities_are_constant_readonly_and_authenticated(self):
+        with isolated_app() as (app, root):
+            from fls_manager import log_cleanup, log_cleanup_actions as actions
+            endpoint = "/api/logs/cleanup/action-capabilities"
+            self.assertEqual(app.test_client().get(endpoint).status_code, 401)
+            with patch.object(actions, "prepare", side_effect=AssertionError("capability reserved")), \
+                    patch.object(actions, "original_result", side_effect=AssertionError("capability read receipt")), \
+                    patch.object(log_cleanup, "_read", side_effect=AssertionError("capability read mutable state")), \
+                    patch.object(log_cleanup, "reconcile_cleanup", side_effect=AssertionError("capability observed")), \
+                    patch.object(log_cleanup, "delete_log_file", side_effect=AssertionError("capability deleted")):
+                response = app.test_client().get(endpoint, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json, {"ok": True, "capabilities": {
+                "version": 1, "original_results": True, "actions": ["delete", "reconcile"],
+                "max_records": 4096, "max_record_bytes": 16384, "max_items": 200, "automatic_expiry": False}})
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertFalse((root / ".log_cleanup_requests").exists())
+            self.assertFalse((root / ".log_cleanup_requests.lock").exists())
+            self.assertFalse((root / ".log_cleanup").exists())
+
+    def test_action_capabilities_reject_query_replacement_and_restore(self):
+        with isolated_app() as (app, root):
+            from fls_manager.backup_lease import release_process_lease, try_process_lease
+            endpoint = "/api/logs/cleanup/action-capabilities"
+            self.assertEqual(app.test_client().get(endpoint + "?current=1", headers=self.headers).status_code, 400)
+            self.assertEqual(app.test_client().get(endpoint, headers={**self.headers, "X-FLS-Installation": "f" * 32}).status_code, 409)
+            lease = try_process_lease(root / ".backup_native_restore.lock")
+            self.assertIsNotNone(lease)
+            try:
+                self.assertEqual(app.test_client().get(endpoint, headers=self.headers).status_code, 503)
+            finally:
+                release_process_lease(lease)
+            self.assertFalse((root / ".log_cleanup_requests").exists())
