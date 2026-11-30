@@ -45,6 +45,12 @@ def _result(function):
     return response, status
 
 
+@bp.get("/api/scripts/directory-delete/capabilities")
+@directory_job_operation
+def api_script_directory_delete_capabilities():
+    return _result(lambda: ({"ok": True, "directory_delete": 1}, 200))
+
+
 @bp.post("/api/scripts/directory-delete")
 @directory_job_operation
 def api_script_directory_delete_start():

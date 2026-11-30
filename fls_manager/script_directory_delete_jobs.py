@@ -77,6 +77,12 @@ def _active(job_id):
         except FileNotFoundError:
             # Owner retirement may unlink its gate after our nonmutating open.
             return False
+        if held.st_nlink == 0 or current.st_nlink == 0:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return False
+            raise records.DirectoryDeleteRecordError()
         if (held.st_nlink != 1 or current.st_nlink != 1 or not stat.S_ISREG(current.st_mode)
                 or getattr(current, "st_file_attributes", 0) & 0x400
                 or (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino)):

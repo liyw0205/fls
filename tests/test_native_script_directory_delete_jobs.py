@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -44,6 +45,75 @@ class NativeDirectoryDeleteJobTests(unittest.TestCase):
     headers = {"X-Token": TOKEN}
     url = "/api/scripts/directory-delete"
     request_id = "a" * 32
+
+    def test_inactive_identity_does_not_precede_transferred_workspace_release(self):
+        with isolated_app() as (app, root):
+            from fls_manager.directory_jobs import DirectoryJobOwner
+            from fls_manager.script_workspace import script_workspace
+
+            self.tree(root)
+            preview = self.preview(app)
+            retired, release = threading.Event(), threading.Event()
+            close = DirectoryJobOwner.close
+
+            def pause_after_retirement(owner):
+                close(owner)
+                retired.set()
+                if not release.wait(5):
+                    raise AssertionError("retirement release missing")
+
+            with patch.object(DirectoryJobOwner, "close", pause_after_retirement):
+                try:
+                    self.assertEqual(self.submit(app, preview).status_code, 202)
+                    self.assertTrue(retired.wait(3))
+                    self.assertFalse(self.wait(app)["active"])
+                    with script_workspace(exclusive=True):
+                        pass
+                finally:
+                    release.set()
+
+    @unittest.skipIf(os.name == "nt", "POSIX unlinked stat observation")
+    def test_readonly_probe_accepts_retirement_between_path_lookup_and_stat(self):
+        with isolated_app() as (_app, root):
+            from fls_manager import script_directory_delete_jobs as jobs
+            gate = jobs.DELETE_IDENTITIES.lease_path(self.request_id)
+            gate.write_bytes(b"00")
+            lstat = Path.lstat
+            probe = jobs.try_process_lease
+            opened = []
+
+            def track_probe(*args, **kwargs):
+                fd = probe(*args, **kwargs)
+                opened.append(fd)
+                return fd
+
+            def retired_stat(path, *args, **kwargs):
+                if path == gate and opened:
+                    gate.unlink()
+                    return os.fstat(opened[0])
+                return lstat(path, *args, **kwargs)
+
+            with patch.object(jobs, "try_process_lease", side_effect=track_probe), \
+                    patch.object(Path, "lstat", retired_stat):
+                self.assertFalse(jobs._active(self.request_id))
+            self.assertFalse(gate.exists())
+
+    def test_capability_is_readonly_authenticated_and_rejects_query_parameters(self):
+        with isolated_app() as (app, root):
+            self.tree(root)
+            client = app.test_client()
+            before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+            with patch("fls_manager.script_directory_delete_jobs.start_delete", side_effect=AssertionError("started")), \
+                    patch("fls_manager.script_directory_delete.capture_directory_delete_scope", side_effect=AssertionError("scan")):
+                response = client.get(self.url + "/capabilities", headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json, {"ok": True, "directory_delete": 1})
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(client.get(self.url + "/capabilities").status_code, 401)
+            self.assertEqual(client.get(self.url + "/capabilities?extra=1", headers=self.headers).status_code, 400)
+            self.assertTrue(all((root / path).read_bytes() == raw for path, raw in before.items()))
+            self.assertFalse((root / ".script_directory_delete_jobs").exists())
+            self.assertFalse((root / ".script_directory_delete_requests").exists())
 
     def tree(self, root):
         target = root / "scripts/private"

@@ -103,7 +103,7 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
             for private in ("credential", "SECRET", "task private", "nested/two.py", "sha256", str(root)):
                 self.assertNotIn(private, result.get_data(as_text=True))
 
-    def test_preview_is_stable_and_readonly_and_does_not_advertise_deletion(self):
+    def test_preview_is_stable_and_readonly_with_separate_deletion_capability(self):
         with isolated_app() as (app, root):
             self.tree(root)
             before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
@@ -118,7 +118,7 @@ class NativeScriptDirectoryDeletePreviewTests(unittest.TestCase):
             self.assertFalse((root / "data/script_directory_delete_jobs").exists())
             self.assertFalse((root / "data/script_directory_delete_requests").exists())
             self.assertEqual(app.test_client().get("/api/scripts/directory-delete/capabilities",
-                                                   headers=self.headers).status_code, 404)
+                                                   headers=self.headers).status_code, 200)
             self.assertEqual(app.test_client().post("/api/scripts/directory-delete", json={},
                                                    headers=self.headers).status_code, 400)
 

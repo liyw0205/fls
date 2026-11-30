@@ -253,7 +253,9 @@ def start_directory_job(target, *, args=(), name, owner=None, scripts=False, wor
     # Reserve a separate worker lease before starting, while the request owns its lease.
     resources = ExitStack()
     # An exclusive workspace lease is transferred, never reacquired as a shared lock.
-    resources.callback(release_process_lease, workspace_lease)
+    workspace = ExitStack()
+    workspace.callback(release_process_lease, workspace_lease)
+    resources.callback(workspace.close)
     try:
         resources.enter_context(directory_job(scripts=scripts))
     except BaseException:
@@ -265,10 +267,14 @@ def start_directory_job(target, *, args=(), name, owner=None, scripts=False, wor
             target(*args)
         finally:
             try:
-                if owner is not None:
-                    owner.close()
+                # Target cleanup is complete before its identity becomes inactive.
+                workspace.close()
             finally:
-                resources.close()
+                try:
+                    if owner is not None:
+                        owner.close()
+                finally:
+                    resources.close()
 
     worker = None
     try:
