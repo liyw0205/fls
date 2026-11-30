@@ -89,13 +89,15 @@ class ScriptWorkspaceLeaseTests(unittest.TestCase):
                 ("post", "/api/online-scripts/install-start-retry/" + "f" * 32, {}),
                 ("post", "/api/online-scripts/install-retry/" + "f" * 32, {}),
             ]
+            with self.exclusive():
+                pass
+            before = {str(path.relative_to(base)): path.read_bytes() if path.is_file() else None
+                      for path in base.rglob("*")}
             with self.exclusive(), contextlib.ExitStack() as stack:
                 guards = [stack.enter_context(patch.object(module, name)) for module, name in (
                     (native_pull, "_ensure_loaded"), (native_repo_pull, "_ensure_loaded"),
                     (debug, "debug_command_info"), (install, "get_online_script"),
                 )]
-                before = {str(path.relative_to(base)): path.read_bytes()
-                          for path in base.rglob("*") if path.is_file()}
                 for method, url, options in requests:
                     with self.subTest(method=method, url=url):
                         response = getattr(client, method)(url, headers=headers, **options)
@@ -105,9 +107,9 @@ class ScriptWorkspaceLeaseTests(unittest.TestCase):
                         self.assertEqual(response.headers["Retry-After"], "1")
                 for guard in guards:
                     guard.assert_not_called()
-                after = {str(path.relative_to(base)): path.read_bytes()
-                         for path in base.rglob("*") if path.is_file()}
-                self.assertEqual(after, before)
+            after = {str(path.relative_to(base)): path.read_bytes() if path.is_file() else None
+                     for path in base.rglob("*")}
+            self.assertEqual(after, before)
 
     def test_history_original_queries_and_other_directory_jobs_remain_available(self):
         with isolated_app() as (app, _):
