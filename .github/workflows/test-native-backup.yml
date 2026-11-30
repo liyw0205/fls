@@ -125,6 +125,7 @@ jobs:
           tests/test_backup_action_receipts.py tests/test_native_backup_action_receipts.py
           tests/test_backup_preflight_receipts.py tests/test_native_backup_preflight_receipts.py
           tests/test_backup_restore_receipts.py tests/test_native_backup_restore_receipts.py
+          tests/test_backup_followup_receipts.py tests/test_native_backup_followup_receipts.py
           tests/test_native_restore_completion.py
           tests/test_backup_request_recovery.py tests/test_backup_file_recovery.py
           tests/test_backup_cancel_recovery.py

@@ -2767,16 +2767,91 @@ def _claim_restore_followup(request_id, kind, operation_id, confirm_retry):
             _release_process_lease(fd)
 
 
+@bp.get(NATIVE_PREFIX + "/followup-action-capabilities")
+def api_backup_native_followup_action_capabilities():
+    if request.args:
+        return _response({"ok": False, "code": "invalid_backup_query"}, 400)
+    return _response({"ok": True, "capabilities": {
+        "version": 1, "original_results": True, "actions": list(backup_actions.FOLLOWUP_ACTIONS),
+        "max_records": backup_actions.MAX_RECORDS, "max_record_bytes": backup_actions.MAX_RECORD_BYTES,
+        "automatic_expiry": False}})
+
+
+@bp.get(NATIVE_PREFIX + "/followup-action-requests/<request_id>")
+def api_backup_native_followup_original_result(request_id):
+    try:
+        if request.args:
+            raise backup_actions.BackupActionError("invalid_backup_query", 400)
+        return _response({"ok": True, "receipt": backup_actions.followup_original_result(request_id, current_app.secret_key)})
+    except backup_actions.BackupActionError as exc:
+        return _response({"ok": False, "code": exc.code}, exc.status)
+
+
+def _recorded_followup_action(action, restore_id, body):
+    context = None
+    try:
+        fields = {"request_id", "record_result", "operation_id"}
+        if action != "cleanup_dependencies":
+            fields.add("confirm_retry")
+        if (set(body) != fields or body["record_result"] is not True or request.args
+                or not backup_actions.valid_id(request.headers.get("X-FLS-Installation"))):
+            raise backup_actions.BackupActionError("invalid_followup_body", 400)
+        data = {key: value for key, value in body.items() if key != "record_result"}
+        context, created = backup_actions.prepare_followup(
+            body["request_id"], action, data, current_app.secret_key,
+            restore_id=restore_id, operation_id=body["operation_id"],
+        )
+        if not created:
+            return _preflight_action_response(context)
+        executor = {
+            "reload_scheduler": _reload_native_restore_scheduler,
+            "install_dependencies": _install_native_restore_dependencies,
+            "cleanup_dependencies": _cleanup_native_restore_dependencies,
+        }[action]
+        response = executor(restore_id, data, action_context=context)
+        payload = response.get_json()
+        outcome = payload.get("action_outcome")
+        statuses = {
+            "scheduler_reloaded": "completed", "scheduler_reload_failed": "failed",
+            "dependency_submitted": "accepted", "dependency_start_failed": "failed",
+            "dependency_cleanup_requested": "accepted", "dependency_resources_cleaned": "completed",
+        }
+        code = payload.get("code")
+        # A signed result failure must not enter an executor's resource cleanup.
+        if outcome in statuses:
+            backup_actions.finish(context, statuses[outcome], outcome)
+        elif code == "legacy_result_unavailable":
+            backup_actions.finish(context, "unknown", code)
+        elif ("rejected", code) in backup_actions._FOLLOWUP_OUTCOMES[action]:
+            backup_actions.finish(context, "rejected", code)
+        return _preflight_action_response(context, response.status_code)
+    except backup_actions.BackupActionError as exc:
+        return _preflight_action_response(context, exc.status, code=exc.code)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return _preflight_action_response(context, 503, code="followup_action_unknown")
+
+
 @bp.route(NATIVE_PREFIX + "/restores/<request_id>/scheduler-reload", methods=["POST"])
 def api_backup_native_restore_scheduler_reload(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "恢复请求标识无效", 400)
-    body, error = _json_body({"operation_id", "confirm_retry"}, {"operation_id", "confirm_retry"})
+    body, error = _json_body({"operation_id", "confirm_retry", "record_result", "request_id"}, {"operation_id", "confirm_retry"})
     if error:
         return error
     operation_id = body["operation_id"]
     if not isinstance(operation_id, str) or not REQUEST_ID_RE.fullmatch(operation_id) or type(body["confirm_retry"]) is not bool:
         return _error("invalid_operation", "调度器重载操作标识或确认无效", 400)
+    if "record_result" in body:
+        return _recorded_followup_action("reload_scheduler", request_id, body)
+    if set(body) != {"operation_id", "confirm_retry"}:
+        return _error("invalid_body", "请求字段无效", 400)
+    return _reload_native_restore_scheduler(request_id, body)
+
+
+def _reload_native_restore_scheduler(request_id, body, *, action_context=None):
+    operation_id = body["operation_id"]
     from ...scheduler import reload_scheduler
     with RESTORE_LOCK:
         try:
@@ -2784,19 +2859,28 @@ def api_backup_native_restore_scheduler_reload(request_id):
                 request_id, "scheduler", operation_id, body["confirm_retry"],
             )
             if response:
+                if action_context is not None and response.get_json().get("replayed"):
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 return response
             RESTORE_SCHEDULER_ACTIVE.add(request_id)
         except Exception:
             return _error("restore_unavailable", "无法安全开始调度器重载，请查询原请求", 503)
+    outcome = None
     try:
         try:
             reload_scheduler()
         except Exception as exc:
+            outcome = "scheduler_reload_failed"
             record = _restore_record_update(request_id, scheduler_state="failed", scheduler_error=_bounded_text(str(exc), 1000))
-            return _response({"ok": False, "restore": _native_restore_payload(record), "msg": "调度器重载失败；目录没有重复恢复"}, 503)
+            return _response({"ok": False, "restore": _native_restore_payload(record), "msg": "调度器重载失败；目录没有重复恢复",
+                              **({"action_outcome": outcome} if action_context is not None else {})}, 503)
+        outcome = "scheduler_reloaded"
         record = _restore_record_update(request_id, scheduler_state="succeeded", scheduler_error="")
-        return _response({"ok": True, "restore": _native_restore_payload(record), "msg": "调度器已重载，恢复目录保持不变"})
+        return _response({"ok": True, "restore": _native_restore_payload(record), "msg": "调度器已重载，恢复目录保持不变",
+                          **({"action_outcome": outcome} if action_context is not None else {})})
     except Exception:
+        if action_context is not None and outcome is not None:
+            return _response({"ok": False, "code": "scheduler_reload_unknown", "action_outcome": outcome}, 503)
         return _error("scheduler_reload_unknown", "调度器重载结果尚未持久确认；查询原恢复请求后再决定", 503)
     finally:
         with RESTORE_LOCK:
@@ -3441,12 +3525,21 @@ def _run_native_restore_dependencies(app, request_id, process_lease_fd=None):
 def api_backup_native_cleanup_restore_dependencies(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "恢复请求标识无效", 400)
-    body, error = _json_body({"operation_id"}, {"operation_id"})
+    body, error = _json_body({"operation_id", "record_result", "request_id"}, {"operation_id"})
     if error:
         return error
     operation_id = body["operation_id"]
     if not isinstance(operation_id, str) or not REQUEST_ID_RE.fullmatch(operation_id):
         return _error("invalid_operation", "原依赖操作标识无效", 400)
+    if "record_result" in body:
+        return _recorded_followup_action("cleanup_dependencies", request_id, body)
+    if set(body) != {"operation_id"}:
+        return _error("invalid_body", "请求字段无效", 400)
+    return _cleanup_native_restore_dependencies(request_id, body)
+
+
+def _cleanup_native_restore_dependencies(request_id, body, *, action_context=None):
+    operation_id = body["operation_id"]
     with RESTORE_LOCK:
         try:
             record = _read_native_restore(request_id)
@@ -3459,11 +3552,15 @@ def api_backup_native_cleanup_restore_dependencies(request_id):
             entry = RESTORE_DEPENDENCY_CLEANUP.get(request_id)
             if entry is None:
                 if not record.get("dependency_cleanup_pending", False):
+                    if action_context is not None:
+                        return _response({"ok": True, "code": "legacy_result_unavailable"})
                     return _native_restore_response(record, replayed=True)
                 fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
                 if fd is None:
                     if _restore_lease_matches(record, "dependency-cleanup"):
                         _publish_dependency_cleanup_intent(request_id, operation_id)
+                        if action_context is not None:
+                            return _response({"ok": True, "action_outcome": "dependency_cleanup_requested"}, 202)
                         record = _read_native_restore(request_id)
                         if record is None or record.get("dependency_operation_id") != operation_id:
                             return _error("operation_id_conflict", "依赖操作已变化，请查询原请求", 409)
@@ -3477,6 +3574,8 @@ def api_backup_native_cleanup_restore_dependencies(request_id):
                         return _error("operation_id_conflict", "依赖操作已变化，未执行清理", 409)
                     if not record.get("dependency_cleanup_pending", False):
                         _release_process_lease(fd)
+                        if action_context is not None:
+                            return _response({"ok": True, "code": "legacy_result_unavailable"})
                         return _native_restore_response(record, replayed=True)
                     _mark_restore_lease(fd, request_id, "dependency-cleanup-active", operation_id)
                 except Exception:
@@ -3496,6 +3595,8 @@ def api_backup_native_cleanup_restore_dependencies(request_id):
             return _error("dependency_cleanup_unavailable", "无法读取依赖清理身份，请查询原请求", 503)
     try:
         record = _complete_dependency_cleanup(request_id, entry)
+        if action_context is not None:
+            return _response({"ok": True, "action_outcome": "dependency_resources_cleaned"})
         return _native_restore_response(record)
     except Exception as exc:
         try:
@@ -3519,18 +3620,29 @@ def api_backup_native_cleanup_restore_dependencies(request_id):
 def api_backup_native_restore_dependencies(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "恢复请求标识无效", 400)
-    body, error = _json_body({"operation_id", "confirm_retry"}, {"operation_id", "confirm_retry"})
+    body, error = _json_body({"operation_id", "confirm_retry", "record_result", "request_id"}, {"operation_id", "confirm_retry"})
     if error:
         return error
     operation_id = body["operation_id"]
     if not isinstance(operation_id, str) or not REQUEST_ID_RE.fullmatch(operation_id) or type(body["confirm_retry"]) is not bool:
         return _error("invalid_operation", "依赖安装操作标识或确认无效", 400)
+    if "record_result" in body:
+        return _recorded_followup_action("install_dependencies", request_id, body)
+    if set(body) != {"operation_id", "confirm_retry"}:
+        return _error("invalid_body", "请求字段无效", 400)
+    return _install_native_restore_dependencies(request_id, body)
+
+
+def _install_native_restore_dependencies(request_id, body, *, action_context=None):
+    operation_id = body["operation_id"]
     with RESTORE_LOCK:
         try:
             record, process_lease_fd, response = _claim_restore_followup(
                 request_id, "dependency", operation_id, body["confirm_retry"],
             )
             if response:
+                if action_context is not None and response.get_json().get("replayed"):
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 return response
             RESTORE_DEPENDENCY_ACTIVE.add(request_id)
             PREFLIGHT_RETAINED_FOR_RESTORE.add(record["preflight_id"])
@@ -3560,10 +3672,15 @@ def api_backup_native_restore_dependencies(request_id):
                 request_id, dependency_state="failed",
                 dependency_error="依赖作业无法启动：" + _bounded_text(str(exc), 900),
             )
-            return _response({"ok": False, "restore": _native_restore_payload(record), "msg": "依赖安装作业无法启动"}, 503)
+            return _response({"ok": False, "restore": _native_restore_payload(record), "msg": "依赖安装作业无法启动",
+                              **({"action_outcome": "dependency_start_failed"} if action_context is not None else {})}, 503)
         except Exception:
+            if action_context is not None:
+                return _response({"ok": False, "code": "dependency_start_unknown", "action_outcome": "dependency_start_failed"}, 503)
             return _error("dependency_start_unknown", "依赖安装启动状态无法持久确认，请查询原请求", 503)
         finally:
             _release_process_lease(process_lease_fd)
+    if action_context is not None:
+        return _response({"ok": True, "action_outcome": "dependency_submitted"}, 202)
     latest = _read_native_restore(request_id)
     return _native_restore_response(latest or record, 202 if latest and latest["dependency_state"] == "running" else 200)

@@ -24,9 +24,11 @@ MAX_RECORD_BYTES = 16 * 1024
 ACTIONS = ("create", "delete", "cancel")
 PREFLIGHT_ACTIONS = ("upload", "cancel")
 RESTORE_ACTIONS = ("submit", "resolve", "recover_directories")
+FOLLOWUP_ACTIONS = ("reload_scheduler", "install_dependencies", "cleanup_dependencies")
 _FIELDS = {"version", "request_id", "action", "intent", "state", "status", "job_id", "code"}
 _PREFLIGHT_FIELDS = (_FIELDS - {"job_id"}) | {"preflight_id"}
 _RESTORE_FIELDS = (_FIELDS - {"job_id"}) | {"restore_id"}
+_FOLLOWUP_FIELDS = _RESTORE_FIELDS | {"operation_id"}
 _OUTCOMES = {
     "create": {("accepted", "backup_submitted"), ("rejected", "busy")},
     "delete": {("completed", "deleted"), ("failed", "not_deleted"),
@@ -57,6 +59,29 @@ _RESTORE_OUTCOMES = {
     )} | {("rejected", code) for code in (
         "restore_still_active", "restore_not_found", "restore_identity_conflict",
     )},
+}
+_FOLLOWUP_REJECTIONS = {
+    ("rejected", code) for code in (
+        "restore_not_found", "restore_not_committed", "restore_outcome_unknown",
+        "operation_id_conflict", "restore_busy", "directory_recovery_required",
+        "restore_operation_capacity", "dependency_cleanup_required",
+    )
+}
+_FOLLOWUP_OUTCOMES = {
+    "reload_scheduler": _FOLLOWUP_REJECTIONS | {
+        ("completed", "scheduler_reloaded"), ("failed", "scheduler_reload_failed"),
+        ("rejected", "scheduler_not_required"), ("rejected", "scheduler_retry_confirmation_required"),
+    },
+    "install_dependencies": _FOLLOWUP_REJECTIONS | {
+        ("accepted", "dependency_submitted"), ("failed", "dependency_start_failed"),
+        ("rejected", "dependencies_not_requested"), ("rejected", "dependency_retry_confirmation_required"),
+        ("rejected", "dependency_archive_unavailable"),
+    },
+    "cleanup_dependencies": {
+        ("accepted", "dependency_cleanup_requested"), ("completed", "dependency_resources_cleaned"),
+        ("rejected", "restore_not_found"), ("rejected", "operation_id_conflict"),
+        ("rejected", "restore_busy"), ("rejected", "dependency_busy"),
+    },
 }
 _LOCK = threading.Lock()
 
@@ -94,19 +119,25 @@ def _signature(value, key, domain):
 
 def _validate(row):
     version = row.get("version") if isinstance(row, dict) else None
-    if type(version) is not int or version not in (1, 2, 3):
+    if type(version) is not int or version not in (1, 2, 3, 4):
         raise ValueError("invalid backup action version")
     fields, actions, outcomes = {
         1: (_FIELDS, ACTIONS, _OUTCOMES),
         2: (_PREFLIGHT_FIELDS, PREFLIGHT_ACTIONS, _PREFLIGHT_OUTCOMES),
         3: (_RESTORE_FIELDS, RESTORE_ACTIONS, _RESTORE_OUTCOMES),
+        4: (_FOLLOWUP_FIELDS, FOLLOWUP_ACTIONS, _FOLLOWUP_OUTCOMES),
     }[version]
     if (set(row) != fields
             or not valid_id(row["request_id"]) or row["action"] not in actions
             or not isinstance(row["intent"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["intent"])):
         raise ValueError("invalid backup action schema")
     action = row["action"]
-    if version in (2, 3):
+    if version == 4:
+        if (not valid_id(row["restore_id"]) or row["restore_id"] == row["request_id"]
+                or not valid_id(row["operation_id"])
+                or (action == "cleanup_dependencies") != (row["operation_id"] != row["request_id"])):
+            raise ValueError("invalid followup action target binding")
+    elif version in (2, 3):
         target = row["preflight_id" if version == 2 else "restore_id"]
         root_action = "upload" if version == 2 else "submit"
         if (not valid_id(target) or (action == root_action) != (target == row["request_id"])):
@@ -127,7 +158,7 @@ def _validate(row):
 
 
 def _domain(version, purpose):
-    return {1: b"", 2: b"preflight-", 3: b"restore-"}[version] + purpose
+    return {1: b"", 2: b"preflight-", 3: b"restore-", 4: b"followup-"}[version] + purpose
 
 
 def _path(request_id):
@@ -240,10 +271,11 @@ def _locked():
 
 def public_receipt(row):
     kind, target = {1: ("backup", "job_id"), 2: ("backup_preflight", "preflight_id"),
-                    3: ("backup_restore", "restore_id")}[row["version"]]
+                    3: ("backup_restore", "restore_id"), 4: ("backup_followup", "restore_id")}[row["version"]]
     return {"request_id": row["request_id"], "kind": kind, "action": row["action"],
             "state": "unknown" if row["state"] == "prepared" else "recorded",
-            "status": row["status"], target: row[target], "code": row["code"]}
+            "status": row["status"], target: row[target], "code": row["code"],
+            **({"operation_id": row["operation_id"]} if row["version"] == 4 else {})}
 
 
 def original_result(request_id, key):
@@ -256,6 +288,10 @@ def preflight_original_result(request_id, key):
 
 def restore_original_result(request_id, key):
     return _original_result(request_id, key, version=3)
+
+
+def followup_original_result(request_id, key):
+    return _original_result(request_id, key, version=4)
 
 
 def _original_result(request_id, key, *, version):
@@ -292,11 +328,23 @@ def prepare_restore(request_id, action, data, key, *, restore_id):
     return _prepare(request_id, action, data, key, version=3, target_name="restore_id", target=restore_id)
 
 
-def _prepare(request_id, action, data, key, *, version, target_name, target):
+def prepare_followup(request_id, action, data, key, *, restore_id, operation_id):
+    if (action not in FOLLOWUP_ACTIONS or not valid_id(restore_id) or restore_id == request_id
+            or not valid_id(operation_id)
+            or (action == "cleanup_dependencies") != (operation_id != request_id)):
+        raise BackupActionError("invalid_followup_action", 400)
+    return _prepare(request_id, action, data, key, version=4, target_name="restore_id",
+                    target=restore_id, operation_id=operation_id)
+
+
+def _prepare(request_id, action, data, key, *, version, target_name, target, operation_id=None):
     path = _path(request_id)
     with _locked():
         domain = _domain(version, b"intent")
-        intent = _signature({"action": action, "input": data, target_name: target}, key, domain)
+        targets = {target_name: target}
+        if version == 4:
+            targets["operation_id"] = operation_id
+        intent = _signature({"action": action, "input": data, **targets}, key, domain)
         try:
             row = _read(request_id, key)
         except FileNotFoundError:
@@ -317,7 +365,7 @@ def _prepare(request_id, action, data, key, *, version, target_name, target):
         for parent, identity in checked:
             backup_commit._expect(parent, identity)
         row = {"version": version, "request_id": request_id, "action": action, "intent": intent,
-               "state": "prepared", "status": "unknown", target_name: target, "code": "interrupted"}
+               "state": "prepared", "status": "unknown", **targets, "code": "interrupted"}
         _write(row, key)
         return BackupContext(row, key), True
 
