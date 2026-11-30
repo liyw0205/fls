@@ -265,6 +265,66 @@ class NativeEnvironmentReceiptTests(unittest.TestCase):
                 self.assertEqual(replay.json["receipt"]["status"], "unknown")
                 launch.assert_called_once()
 
+    def test_observer_releases_parent_log_without_job_get_on_exit_and_failures(self):
+        for failure in (None, "receipt", "supervisor"):
+            with self.subTest(failure=failure), isolated_app() as (app, root):
+                from fls_manager.backup_lease import release_process_lease, try_process_lease
+                from fls_manager.environment_actions import EnvironmentActionError
+                from fls_manager.log_access import log_file_access
+                from fls_manager.routes import deps, environment_actions
+                process = ControlledInstallProcess(released=False)
+                captured = {}
+
+                def launch(*args, **kwargs):
+                    captured["log"] = kwargs["stdout"]
+                    return process
+
+                original_wait = process.wait
+
+                def wait():
+                    result = original_wait()
+                    if failure == "supervisor":
+                        raise subprocess.SubprocessError("controlled supervisor failure")
+                    return result
+
+                try:
+                    with patch.object(deps, "InstallProcess", side_effect=launch), \
+                            patch.object(process, "wait", side_effect=wait):
+                        response = app.test_client().post("/api/deps/install", json={
+                            "request_id": self.request_id, "name": "fixture", "record_result": True,
+                        }, headers=self.headers(app))
+                        self.assertEqual(response.status_code, 200, response.json)
+                        observer = next(worker for worker in threading.enumerate()
+                            if worker.name == "fls-environment-result-" + self.request_id)
+                        log = captured["log"]
+                        self.assertFalse(log.closed)
+                        path = root / ".environment_requests" / (self.request_id + ".json")
+                        prepared = path.read_bytes()
+                        finish = environment_actions.finish
+                        with patch.object(environment_actions, "finish",
+                                side_effect=EnvironmentActionError() if failure == "receipt" else finish), \
+                                patch.object(deps, "_poll_install_process",
+                                    side_effect=AssertionError("observer queried mutable job")):
+                            process.release.set()
+                            observer.join(5)
+                            self.assertFalse(observer.is_alive())
+                        self.assertTrue(log.closed, "parent log remained open after original observation")
+                        with log_file_access(log.access.path, exclusive=True):
+                            pass
+                        lease = try_process_lease(root / ".backup_native_restore.lock")
+                        try:
+                            self.assertIsNotNone(lease, "parent log still blocks restore after observer exit")
+                        finally:
+                            release_process_lease(lease)
+                        receipt = self.original(app)
+                        if failure == "receipt":
+                            self.assertEqual(path.read_bytes(), prepared)
+                            self.assertEqual(receipt["state"], "unknown")
+                        else:
+                            self.assertEqual(receipt["status"], "unknown" if failure else "succeeded")
+                finally:
+                    process.release.set()
+
     def test_real_supervised_fixture_records_exit_without_job_queries(self):
         with isolated_app() as (app, root):
             from fls_manager.routes import deps

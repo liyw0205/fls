@@ -130,6 +130,13 @@ def start_environment_process(factory, *args, **kwargs):
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
             # Never replace a published original result or infer it from a job/log.
             logging.getLogger(__name__).warning("environment original exit result could not be saved")
+        finally:
+            if result.get("process") is not None:
+                try:
+                    # The supervisor owns its own inherited handles and leases.
+                    kwargs["stdout"].close()
+                except (OSError, RuntimeError, ValueError):
+                    logging.getLogger(__name__).warning("environment parent log could not be closed")
 
     try:
         start_directory_job(observe, name="fls-environment-result-" + context.row["request_id"])
