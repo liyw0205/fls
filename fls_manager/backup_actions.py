@@ -22,12 +22,18 @@ from .receipt_io import open_receipt, publish_receipt
 MAX_RECORDS = 4096
 MAX_RECORD_BYTES = 16 * 1024
 ACTIONS = ("create", "delete", "cancel")
+PREFLIGHT_ACTIONS = ("upload", "cancel")
 _FIELDS = {"version", "request_id", "action", "intent", "state", "status", "job_id", "code"}
+_PREFLIGHT_FIELDS = (_FIELDS - {"job_id"}) | {"preflight_id"}
 _OUTCOMES = {
     "create": {("accepted", "backup_submitted"), ("rejected", "busy")},
     "delete": {("completed", "deleted"), ("failed", "not_deleted"),
                ("rejected", "not_found"), ("rejected", "stale_file")},
     "cancel": {("accepted", "cancel_requested"), ("rejected", "not_found"), ("rejected", "not_cancellable")},
+}
+_PREFLIGHT_OUTCOMES = {
+    "upload": {("accepted", "preflight_submitted"), ("rejected", "capacity"), ("rejected", "busy")},
+    "cancel": _OUTCOMES["cancel"],
 }
 _LOCK = threading.Lock()
 
@@ -64,20 +70,29 @@ def _signature(value, key, domain):
 
 
 def _validate(row):
-    if (not isinstance(row, dict) or set(row) != _FIELDS
-            or type(row["version"]) is not int or row["version"] != 1
-            or not valid_id(row["request_id"]) or row["action"] not in ACTIONS
+    preflight = isinstance(row, dict) and type(row.get("version")) is int and row["version"] == 2
+    if (not isinstance(row, dict) or set(row) != (_PREFLIGHT_FIELDS if preflight else _FIELDS)
+            or type(row["version"]) is not int or row["version"] != (2 if preflight else 1)
+            or not valid_id(row["request_id"]) or row["action"] not in (PREFLIGHT_ACTIONS if preflight else ACTIONS)
             or not isinstance(row["intent"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["intent"])):
         raise ValueError("invalid backup action schema")
-    action, job_id = row["action"], row["job_id"]
-    if (action == "create" and job_id != row["request_id"]
+    action = row["action"]
+    if preflight:
+        target = row["preflight_id"]
+        if (not valid_id(target) or action == "upload" and target != row["request_id"]
+                or action == "cancel" and target == row["request_id"]):
+            raise ValueError("invalid preflight action binding")
+    else:
+        job_id = row["job_id"]
+        if (action == "create" and job_id != row["request_id"]
             or action == "delete" and job_id is not None
             or action == "cancel" and (not valid_job_id(job_id) or job_id == row["request_id"])):
-        raise ValueError("invalid backup action binding")
+            raise ValueError("invalid backup action binding")
     outcome = row["status"], row["code"]
     if row["state"] == "prepared" and outcome == ("unknown", "interrupted"):
         return
-    if row["state"] == "finished" and (outcome in _OUTCOMES[action]
+    outcomes = _PREFLIGHT_OUTCOMES if preflight else _OUTCOMES
+    if row["state"] == "finished" and (outcome in outcomes[action]
             or outcome == ("unknown", "legacy_result_unavailable")):
         return
     raise ValueError("contradictory backup action outcome")
@@ -126,10 +141,11 @@ def _read(request_id, key):
     if not isinstance(row, dict):
         raise ValueError("invalid backup receipt")
     signature = row.pop("signature", None)
-    if (not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature)
-            or not hmac.compare_digest(signature, _signature(row, key, b"receipt"))):
-        raise ValueError("invalid backup receipt signature")
     _validate(row)
+    domain = b"preflight-receipt" if row["version"] == 2 else b"receipt"
+    if (not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature)
+            or not hmac.compare_digest(signature, _signature(row, key, domain))):
+        raise ValueError("invalid backup receipt signature")
     if row["request_id"] != request_id:
         raise ValueError("backup receipt identity mismatch")
     return row
@@ -137,7 +153,8 @@ def _read(request_id, key):
 
 def _write(row, key):
     _validate(row)
-    raw = _encoded({**row, "signature": _signature(row, key, b"receipt")})
+    domain = b"preflight-receipt" if row["version"] == 2 else b"receipt"
+    raw = _encoded({**row, "signature": _signature(row, key, domain)})
     if len(raw) > MAX_RECORD_BYTES:
         raise ValueError("oversized backup receipt")
     checked = _parents(create=True)
@@ -190,15 +207,28 @@ def _locked():
 
 
 def public_receipt(row):
-    return {"request_id": row["request_id"], "kind": "backup", "action": row["action"],
+    preflight = row["version"] == 2
+    target = "preflight_id" if preflight else "job_id"
+    return {"request_id": row["request_id"], "kind": "backup_preflight" if preflight else "backup", "action": row["action"],
             "state": "unknown" if row["state"] == "prepared" else "recorded",
-            "status": row["status"], "job_id": row["job_id"], "code": row["code"]}
+            "status": row["status"], target: row[target], "code": row["code"]}
 
 
 def original_result(request_id, key):
+    return _original_result(request_id, key, version=1)
+
+
+def preflight_original_result(request_id, key):
+    return _original_result(request_id, key, version=2)
+
+
+def _original_result(request_id, key, *, version):
     _path(request_id)
     try:
-        return public_receipt(_read(request_id, key))
+        row = _read(request_id, key)
+        if row["version"] != version:
+            raise FileNotFoundError()
+        return public_receipt(row)
     except FileNotFoundError:
         raise BackupActionError("backup_receipt_missing", 404) from None
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, RecursionError):
@@ -206,17 +236,30 @@ def original_result(request_id, key):
 
 
 def prepare(request_id, action, data, key, *, job_id=None):
-    path = _path(request_id)
     if action not in ACTIONS:
         raise BackupActionError("invalid_backup_action", 400)
+    return _prepare(request_id, action, data, key, version=1, target_name="job_id", target=job_id)
+
+
+def prepare_preflight(request_id, action, data, key, *, preflight_id):
+    if (action not in PREFLIGHT_ACTIONS or not valid_id(preflight_id)
+            or action == "upload" and request_id != preflight_id
+            or action == "cancel" and request_id == preflight_id):
+        raise BackupActionError("invalid_preflight_action", 400)
+    return _prepare(request_id, action, data, key, version=2, target_name="preflight_id", target=preflight_id)
+
+
+def _prepare(request_id, action, data, key, *, version, target_name, target):
+    path = _path(request_id)
     with _locked():
-        intent = _signature({"action": action, "input": data, "job_id": job_id}, key, b"intent")
+        domain = b"preflight-intent" if version == 2 else b"intent"
+        intent = _signature({"action": action, "input": data, target_name: target}, key, domain)
         try:
             row = _read(request_id, key)
         except FileNotFoundError:
             row = None
         if row is not None:
-            if row["action"] != action or row["intent"] != intent:
+            if row["version"] != version or row["action"] != action or row["intent"] != intent:
                 raise BackupActionError("backup_request_conflict", 409)
             return BackupContext(row, key), False
         checked = _parents(create=True)
@@ -230,8 +273,8 @@ def prepare(request_id, action, data, key, *, job_id=None):
                     raise BackupActionError("backup_receipts_full")
         for parent, identity in checked:
             backup_commit._expect(parent, identity)
-        row = {"version": 1, "request_id": request_id, "action": action, "intent": intent,
-               "state": "prepared", "status": "unknown", "job_id": job_id, "code": "interrupted"}
+        row = {"version": version, "request_id": request_id, "action": action, "intent": intent,
+               "state": "prepared", "status": "unknown", target_name: target, "code": "interrupted"}
         _write(row, key)
         return BackupContext(row, key), True
 

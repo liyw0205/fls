@@ -25,7 +25,7 @@ from . import dependency_evidence, dependency_maintenance, directory_evidence
 from ...storage import storage_transaction, write_json
 from ...sensitive import mask_sensitive_text
 from ... import backup_actions, backup_commit
-from ...directory_jobs import directory_job_operation
+from ...directory_jobs import directory_job_operation, start_directory_job
 from ...data_access import directory_access, PanelStorageBusy
 from ...backup_lease import try_process_lease as _try_process_lease, release_process_lease as _release_process_lease
 from ...receipt_io import open_receipt, publish_receipt
@@ -853,6 +853,7 @@ def api_backup_native_capabilities():
 
 
 @bp.route(NATIVE_PREFIX + "/preflights", methods=["POST"])
+@directory_job_operation
 def api_backup_native_create_preflight():
     if request.mimetype != "multipart/form-data":
         return _error("multipart_required", "归档必须通过 multipart 文件上传", 415)
@@ -863,7 +864,10 @@ def api_backup_native_create_preflight():
     try:
         if len(request.files) != 1 or len(request.files.getlist("file")) != 1:
             return _error("invalid_upload", "必须恰好上传一个归档文件", 400)
-        if set(request.files) != {"file"} or set(request.form) != {"preflight_id"}:
+        recorded = "record_result" in request.form
+        fields = {"preflight_id", "record_result"} if recorded else {"preflight_id"}
+        if (set(request.files) != {"file"} or set(request.form) != fields
+                or recorded and request.form.getlist("record_result") != ["true"]):
             return _error("invalid_upload", "上传字段无效或重复", 400)
         ids = request.form.getlist("preflight_id")
         if len(ids) != 1 or not REQUEST_ID_RE.fullmatch(ids[0]):
@@ -874,11 +878,19 @@ def api_backup_native_create_preflight():
     except (AttributeError, TypeError, ValueError):
         return _error("invalid_upload", "上传字段无效", 400)
 
+    if recorded:
+        return _recorded_preflight_upload(upload, preflight_id, filename, suffix)
+    return _create_preflight(upload, preflight_id, filename, suffix)
+
+
+def _create_preflight(upload, preflight_id, filename, suffix, *, action_context=None):
     now = int(time.time())
     existing_ready = None
     existing_checking = None
     with PREFLIGHT_LOCK:
         try:
+            if action_context is not None and _read_preflight_record(preflight_id) is not None:
+                return _response({"ok": True, "code": "legacy_result_unavailable"})
             _expire_preflight_records(now)
             existing = _read_preflight_record(preflight_id)
         except Exception:
@@ -1006,14 +1018,11 @@ def api_backup_native_create_preflight():
         with PREFLIGHT_LOCK:
             _write_preflight_record(preflight_id, record)
         app = current_app._get_current_object()
-        worker = threading.Thread(
-            target=_run_preflight_check,
-            args=(app, preflight_id, suffix, archive_path, cancel_event),
-            name="backup-preflight-" + preflight_id[:8],
-            daemon=True,
-        )
         try:
-            worker.start()
+            start_directory_job(
+                _run_preflight_check, args=(app, preflight_id, suffix, archive_path, cancel_event),
+                name="backup-preflight-" + preflight_id[:8],
+            )
         except Exception as exc:
             raise PreflightStartError("preflight worker could not start") from exc
     except Exception as exc:
@@ -1045,6 +1054,49 @@ def api_backup_native_create_preflight():
     }, 202)
 
 
+def _preflight_action_response(context, status=200, *, code=None):
+    payload = {"ok": status < 400}
+    if context is not None:
+        payload["receipt"] = backup_actions.public_receipt(context.row)
+    if code is not None:
+        payload["code"] = code
+    return _response(payload, status)
+
+
+def _recorded_preflight_upload(upload, preflight_id, filename, suffix):
+    context = None
+    try:
+        if request.args or not backup_actions.valid_id(request.headers.get("X-FLS-Installation")):
+            raise backup_actions.BackupActionError("invalid_preflight_body", 400)
+        size, digest = _fingerprint_upload(upload)
+        if size == 0:
+            return _error("empty_archive", "备份归档不能为空", 422)
+        data = {"filename": filename, "format": suffix, "size": size, "sha256": digest}
+        context, created = backup_actions.prepare_preflight(
+            preflight_id, "upload", data, current_app.secret_key, preflight_id=preflight_id,
+        )
+        if not created:
+            return _preflight_action_response(context)
+        response = _create_preflight(upload, preflight_id, filename, suffix, action_context=context)
+        payload = response.get_json()
+        # A failed signed save must not enter upload cleanup after the worker started.
+        if response.status_code == 202 and payload.get("accepted") is True:
+            backup_actions.finish(context, "accepted", "preflight_submitted")
+        elif payload.get("code") in ("preflight_capacity", "preflight_busy"):
+            backup_actions.finish(context, "rejected", "capacity" if payload["code"] == "preflight_capacity" else "busy")
+        elif payload.get("code") == "legacy_result_unavailable":
+            backup_actions.finish(context, "unknown", "legacy_result_unavailable")
+        return _preflight_action_response(context, response.status_code)
+    except backup.BackupLimitExceeded:
+        return _error("upload_too_large", "备份文件超过面板有效上传上限", 413)
+    except backup_actions.BackupActionError as exc:
+        return _preflight_action_response(context, exc.status, code=exc.code)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return _preflight_action_response(context, 503, code="preflight_action_unknown")
+
+
 @bp.route(NATIVE_PREFIX + "/preflights/<preflight_id>")
 def api_backup_native_preflight(preflight_id):
     if not REQUEST_ID_RE.fullmatch(preflight_id):
@@ -1064,9 +1116,18 @@ def api_backup_native_preflight(preflight_id):
 
 
 @bp.route(NATIVE_PREFIX + "/preflights/<preflight_id>/cancel", methods=["POST"])
+@directory_job_operation
 def api_backup_native_cancel_preflight(preflight_id):
     if not REQUEST_ID_RE.fullmatch(preflight_id):
         return _error("invalid_preflight_id", "备份预检查标识无效", 400)
+    if request.is_json or request.content_length:
+        body, error = _json_body({"request_id", "record_result"}, set())
+        if error:
+            return error
+        if "record_result" in body:
+            return _recorded_preflight_cancel(preflight_id, body)
+        if body:
+            return _error("invalid_preflight_body", "预检查取消字段无效", 400)
     with PREFLIGHT_LOCK:
         try:
             record = _read_preflight_record(preflight_id)
@@ -1081,6 +1142,66 @@ def api_backup_native_cancel_preflight(preflight_id):
         cancel_event.set()
         payload = _preflight_payload(record)
     return _response({"ok": True, "accepted": True, "preflight": payload}, 202)
+
+
+def _recorded_preflight_cancel(preflight_id, body):
+    context = None
+    try:
+        if (set(body) != {"request_id", "record_result"} or body["record_result"] is not True
+                or request.args or not backup_actions.valid_id(request.headers.get("X-FLS-Installation"))
+                or not backup_actions.valid_id(body["request_id"]) or body["request_id"] == preflight_id):
+            raise backup_actions.BackupActionError("invalid_preflight_body", 400)
+        context, created = backup_actions.prepare_preflight(
+            body["request_id"], "cancel", {}, current_app.secret_key, preflight_id=preflight_id,
+        )
+        if not created:
+            return _preflight_action_response(context)
+        with PREFLIGHT_LOCK:
+            record = _read_preflight_record(preflight_id)
+            event = PREFLIGHT_CANCEL_EVENTS.get(preflight_id)
+            if record is None:
+                backup_actions.finish(context, "rejected", "not_found")
+                status = 404
+            elif (record["state"] not in ("uploading", "checking")
+                    or preflight_id not in PREFLIGHT_ACTIVE or event is None):
+                backup_actions.finish(context, "rejected", "not_cancellable")
+                status = 409
+            elif event.is_set():
+                backup_actions.finish(context, "unknown", "legacy_result_unavailable")
+                status = 200
+            else:
+                event.set()
+                backup_actions.finish(context, "accepted", "cancel_requested")
+                status = 202
+        return _preflight_action_response(context, status)
+    except backup_actions.BackupActionError as exc:
+        return _preflight_action_response(context, exc.status, code=exc.code)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return _preflight_action_response(context, 503, code="preflight_action_unknown")
+
+
+@bp.get(NATIVE_PREFIX + "/preflight-action-requests/<request_id>")
+@directory_job_operation
+def api_backup_native_preflight_original_result(request_id):
+    try:
+        if request.args:
+            raise backup_actions.BackupActionError("invalid_backup_query", 400)
+        return _response({"ok": True, "receipt": backup_actions.preflight_original_result(request_id, current_app.secret_key)})
+    except backup_actions.BackupActionError as exc:
+        return _response({"ok": False, "code": exc.code}, exc.status)
+
+
+@bp.get(NATIVE_PREFIX + "/preflight-action-capabilities")
+@directory_job_operation
+def api_backup_native_preflight_action_capabilities():
+    if request.args:
+        return _response({"ok": False, "code": "invalid_backup_query"}, 400)
+    return _response({"ok": True, "capabilities": {
+        "version": 1, "original_results": True, "actions": list(backup_actions.PREFLIGHT_ACTIONS),
+        "max_records": backup_actions.MAX_RECORDS, "max_record_bytes": backup_actions.MAX_RECORD_BYTES,
+        "automatic_expiry": False}})
 
 
 @bp.route(NATIVE_PREFIX + "/files")

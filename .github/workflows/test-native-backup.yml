@@ -123,6 +123,7 @@ jobs:
         run: >-
           python -m pytest -v --durations=10 -o faulthandler_timeout=60
           tests/test_backup_action_receipts.py tests/test_native_backup_action_receipts.py
+          tests/test_backup_preflight_receipts.py tests/test_native_backup_preflight_receipts.py
           tests/test_backup_request_recovery.py tests/test_backup_file_recovery.py
           tests/test_backup_cancel_recovery.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
