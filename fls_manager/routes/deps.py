@@ -32,6 +32,9 @@ from ..install_records import (
 )
 from ..ui.layout import layout
 from ..ui.components import page_header_card, page_header, table_card, empty_table_row
+from .environment_actions import (
+    environment_context, record_environment_event, recorded_environment, start_environment_process,
+)
 
 bp = Blueprint("deps", __name__)
 
@@ -327,6 +330,7 @@ def _cancel_install_job(install_id, cancel_id):
     if _pending_install_receipt(install_id):
         return _cancel_receipt_response(info, cancel_id)
     if not info.get("running") or info.get("status") != "running":
+        record_environment_event("rejected", "not_cancellable")
         return {
             **_install_cancel_payload(info), "ok": False, "request_id": cancel_id,
             "msg": "安装已结束或结果未知，未发送取消信号。",
@@ -372,6 +376,7 @@ def _cancel_install_job(install_id, cancel_id):
     info.update(
         cancel_request_id=cancel_id, cancel_status="requested", cancel_error="",
     )
+    record_environment_event("accepted", "cancel_requested")
     try:
         process.terminate()
         try:
@@ -539,6 +544,7 @@ def deps_install_cancel(install_id):
 
 
 @bp.route("/api/deps/install-cancel/<install_id>", methods=["POST"])
+@recorded_environment("cancel")
 def api_deps_install_cancel(install_id):
     try:
         install_id = install_request_id(install_id)
@@ -652,6 +658,7 @@ def _retry_install_start(install_id, retry_id):
     if error:
         return {"ok": False, "request_id": retry_id, "msg": error, "receipt_pending": True}, 503
     if original.get("retry_confirmation_required"):
+        record_environment_event("rejected", "confirmation_required")
         return {
             "ok": False, "request_id": retry_id, "original_id": install_id,
             "msg": "面板重启后需先确认原安装进程已停止，未启动重试。",
@@ -704,6 +711,7 @@ def _retry_install_start(install_id, retry_id):
     except InstallHistoryLimitError as exc:
         return {"ok": False, "request_id": retry_id, "msg": str(exc)}, 409
     except InstallRetryConfirmationRequired as exc:
+        record_environment_event("rejected", "confirmation_required")
         return {
             "ok": False, "request_id": retry_id, "original_id": install_id,
             "msg": str(exc), "confirmation_required": True, "retry_available": False,
@@ -755,14 +763,14 @@ def _retry_install_start(install_id, retry_id):
                 command.extend(("uninstall", "-y", package))
             else:
                 command.extend(("install", package))
-            process = InstallProcess(
+            process = start_environment_process(InstallProcess,
                 command,
                 stdout=fp, stderr=subprocess.STDOUT, cwd=str(BASE_DIR),
             )
         else:
             from .runtime import runtime_install_command
             cmd_text = runtime_install_command(package)
-            process = InstallProcess(
+            process = start_environment_process(InstallProcess,
                 ["sh", "-lc", cmd_text], stdout=fp, stderr=subprocess.STDOUT,
                 cwd=str(BASE_DIR), env=os.environ.copy(),
             )
@@ -794,7 +802,9 @@ def _confirm_install_retry_safety(install_id, data):
     except ValueError as exc:
         return {"ok": False, "request_id": "", "msg": str(exc)}, 400
     confirmed = data.get("confirm_not_running") if hasattr(data, "get") else None
-    if request_id != install_id or (confirmed is not True and confirmed != "true"):
+    context = environment_context()
+    if ((request_id != install_id if context is None else request_id != context.row["request_id"])
+            or (confirmed is not True and confirmed != "true")):
         return {
             "ok": False, "request_id": request_id,
             "msg": "确认请求必须绑定原安装 ID，并明确确认安装进程已停止。",
@@ -831,6 +841,7 @@ def _confirm_install_retry_safety(install_id, data):
     live = DEPS_RUNNING.get(install_id)
     if isinstance(live, dict):
         live["retry_confirmation_required"] = False
+    record_environment_event("confirmed", "stop_acknowledged")
     return {
         "ok": True, "request_id": request_id, "install_id": install_id,
         "status": info.get("status", "unknown"), "running": bool(info.get("running")),
@@ -1339,7 +1350,7 @@ def deps_install():
             return redirect(url_for("deps.deps_install_log", install_id=install_id, back="/deps"))
 
     try:
-        info["process"] = InstallProcess(
+        info["process"] = start_environment_process(InstallProcess,
             [sys.executable, "-m", "pip", "install", name],
             stdout=log_fp,
             stderr=subprocess.STDOUT,
@@ -1367,6 +1378,7 @@ def deps_install():
 
 
 @bp.route("/api/deps/install", methods=["POST"])
+@recorded_environment("install")
 def api_deps_install():
     request_id = ""
     data = request.get_json(silent=True) if request.is_json else request.form
@@ -1422,6 +1434,7 @@ def _conflicting_dependency_operation(package, *, exclude_ids=()):
 
 
 @bp.route("/api/deps/uninstall", methods=["POST"])
+@recorded_environment("uninstall")
 def api_deps_uninstall():
     import sys
 
@@ -1557,7 +1570,7 @@ def api_deps_uninstall():
         "============================================================\n"
     ).encode("utf-8"))
     try:
-        info["process"] = InstallProcess(
+        info["process"] = start_environment_process(InstallProcess,
             [sys.executable, "-m", "pip", "uninstall", "-y", package],
             stdout=log_fp,
             stderr=subprocess.STDOUT,
@@ -1637,6 +1650,7 @@ def deps_install_recovery_confirm(install_id):
 
 
 @bp.route("/api/deps/install-recovery-confirm/<install_id>", methods=["POST"])
+@recorded_environment("confirm_stopped")
 def api_deps_install_recovery_confirm(install_id):
     data = request.get_json(silent=True) if request.is_json else request.form
     payload, status = _confirm_install_retry_safety(install_id, data)
@@ -1644,6 +1658,7 @@ def api_deps_install_recovery_confirm(install_id):
 
 
 @bp.route("/api/deps/install-retry/<install_id>", methods=["POST"])
+@recorded_environment("retry")
 def api_deps_install_retry(install_id):
     try:
         install_id = install_request_id(install_id)

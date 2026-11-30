@@ -15,6 +15,7 @@ from ..state import DEPS_RUNNING
 from ..utils import now_str, safe_name
 from ..install_records import get_install_job, persist_install_job
 from .deps import install_api_payload, install_request_id, prune_install_results, _persist_dependency_state
+from .environment_actions import recorded_environment, start_environment_process
 
 bp = Blueprint("runtime", __name__)
 
@@ -264,7 +265,7 @@ def install_runtime(runtime):
     log_fp.write(header.encode("utf-8"))
 
     try:
-        info["process"] = InstallProcess(
+        info["process"] = start_environment_process(InstallProcess,
             ["sh", "-lc", cmd_text],
             stdout=log_fp,
             stderr=subprocess.STDOUT,
@@ -289,6 +290,7 @@ def install_runtime(runtime):
 
 
 @bp.route("/api/install/runtime/<runtime>", methods=["POST"])
+@recorded_environment("runtime")
 def api_install_runtime(runtime):
     data = request.get_json(silent=True) if request.is_json else request.form
     request_id = str(data.get("request_id") or "").strip() if isinstance(data, dict) else ""
