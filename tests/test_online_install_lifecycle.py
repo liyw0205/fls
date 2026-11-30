@@ -320,7 +320,9 @@ class OnlineInstallLifecycleTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Installation commands use sh")
     def test_real_stop_worker_finishes_while_stop_request_waits(self):
         with isolated_app() as (app, base_dir):
-            from fls_manager.online_scripts.install import install_worker, terminate_install_process
+            from fls_manager.online_scripts.install import (
+                install_worker, terminate_install_process, online_install_should_stop,
+            )
 
             info = self.register(base_dir)
             ready = base_dir / "ready"
@@ -328,9 +330,17 @@ class OnlineInstallLifecycleTests(unittest.TestCase):
             command = f"exec {shlex.quote(sys.executable)} -c {shlex.quote(code)}"
             worker = threading.Thread(target=install_worker, args=("install", self.item(command)))
             original_terminate = terminate_install_process
+            allow_worker_stop = threading.Event()
+
+            def worker_stop_after_request_claim(install_id):
+                if threading.current_thread() is worker and ready.exists():
+                    self.assertTrue(allow_worker_stop.wait(5), "Stop request never claimed process interruption")
+                return online_install_should_stop(install_id)
 
             def terminate_and_wait_for_worker(proc):
+                self.assertIsNot(threading.current_thread(), worker)
                 result = original_terminate(proc)
+                allow_worker_stop.set()
                 worker.join(timeout=2)
                 self.assertFalse(worker.is_alive(), "Stop request held the lifecycle lock")
                 self.assertEqual(self.snapshot()["status"], "已停止")
@@ -339,6 +349,9 @@ class OnlineInstallLifecycleTests(unittest.TestCase):
             with patch("fls_manager.online_scripts.install.download_online_script_logged"), patch(
                 "fls_manager.online_scripts.install.terminate_install_process",
                 side_effect=terminate_and_wait_for_worker,
+            ), patch(
+                "fls_manager.online_scripts.install.online_install_should_stop",
+                side_effect=worker_stop_after_request_claim,
             ):
                 worker.start()
                 try:
@@ -351,11 +364,65 @@ class OnlineInstallLifecycleTests(unittest.TestCase):
                     self.assertEqual(info["returncode"], -signal.SIGTERM)
                     self.assertIsNone(info["process"])
                 finally:
+                    allow_worker_stop.set()
                     proc = info.get("process")
                     if proc and proc.poll() is None:
                         original_terminate(proc)
                     worker.join(timeout=3)
             self.assertFalse(worker.is_alive())
+
+    @unittest.skipIf(os.name == "nt", "Installation commands use sh")
+    def test_worker_claimed_stop_can_return_accepted_before_terminal_publication(self):
+        with isolated_app() as (app, base_dir):
+            from fls_manager.online_scripts import install
+
+            info = self.register(base_dir)
+            ready = base_dir / "ready"
+            code = f"import pathlib,time; pathlib.Path({str(ready)!r}).touch(); time.sleep(30)"
+            command = f"exec {shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+            before_terminal = threading.Event()
+            publish_terminal = threading.Event()
+            real_command, real_log = install.run_logged_command, install.append_log
+
+            def finish_command_before_publishing(*args, **kwargs):
+                try:
+                    return real_command(*args, **kwargs)
+                except install.InstallStopped:
+                    before_terminal.set()
+                    self.assertTrue(publish_terminal.wait(5), "Terminal publication was not released")
+                    raise
+
+            def stop_request_waits_for_worker(path, message):
+                if "===== 用户请求停止安装:" in message:
+                    self.assertTrue(before_terminal.wait(5), "Worker did not claim the durable stop request")
+                return real_log(path, message)
+
+            worker = threading.Thread(target=install.install_worker, args=("install", self.item(command)))
+            with (patch.object(install, "download_online_script_logged"),
+                    patch.object(install, "run_logged_command", side_effect=finish_command_before_publishing),
+                    patch.object(install, "append_log", side_effect=stop_request_waits_for_worker)):
+                worker.start()
+                try:
+                    self.wait_for(ready.exists)
+                    response = app.test_client().post(
+                        "/api/online-scripts/install-stop/install", headers={"X-Token": TOKEN},
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertTrue(before_terminal.is_set())
+                    self.assertTrue(response.json["running"])
+                    self.assertEqual(response.json["status"], "停止中")
+                    self.assertEqual(self.snapshot()["status"], "停止中")
+                finally:
+                    publish_terminal.set()
+                    proc = info.get("process")
+                    if proc and proc.poll() is None:
+                        install.terminate_install_process(proc)
+                    worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(info["status"], "已停止")
+            self.assertEqual(info["returncode"], -signal.SIGTERM)
+            self.assertIsNone(info["process"])
+            self.assertEqual(self.snapshot()["status"], "已停止")
 
     @unittest.skipIf(os.name == "nt", "Installation commands use sh")
     def test_real_timeout_escalates_to_kill_and_persists_actual_exit(self):
