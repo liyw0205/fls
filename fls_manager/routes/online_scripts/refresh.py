@@ -30,6 +30,7 @@ from ...online_scripts.refresh_coordination import REFRESH_IDENTITIES, refresh_a
 from ...online_scripts.source import online_script_cache_fingerprint, online_script_source_fingerprint
 from ...models import load_proxies
 from ...utils import now_str
+from .native_source_actions import mark_attempted, read_action_body, recorded_action, reject_recorded_request
 
 
 def _claim_refresh_operation(function):
@@ -126,6 +127,9 @@ def _submit_online_refresh(proxy_id, raw_request_id=""):
         request_id = _refresh_request_id(raw_request_id)
     except ValueError as exc:
         return {"ok": False, "status": "参数错误", "error": str(exc), "request_id": ""}, 400
+    recorded = reject_recorded_request({"request_id": request_id})
+    if recorded is not None:
+        return recorded.get_json(), recorded.status_code
     try:
         info = get_online_refresh_submission(proxy_id, request_id)
         if info is None:
@@ -140,6 +144,7 @@ def _submit_online_refresh(proxy_id, raw_request_id=""):
                         "error": f"读取代理配置失败：{e}"}, 500
             cache_fingerprint = online_script_cache_fingerprint()
             source_fingerprint = online_script_source_fingerprint()
+            mark_attempted()
             info = reserve_online_refresh(proxy_id, request_id, cache_fingerprint, source_fingerprint)
     except OnlineRefreshHistoryFull as exc:
         return {"ok": False, "status": "历史已满", "request_id": request_id,
@@ -218,12 +223,16 @@ def _submit_online_refresh_retry(original_request_id, proxy_id, raw_request_id="
         request_id = _refresh_request_id(raw_request_id)
     except ValueError as exc:
         return {"ok": False, "status": "参数错误", "error": str(exc), "request_id": ""}, 400
+    recorded = reject_recorded_request({"request_id": request_id})
+    if recorded is not None:
+        return recorded.get_json(), recorded.status_code
     try:
         info = get_online_refresh_retry(original_request_id, proxy_id, request_id)
         if info is None:
             validate_proxy_id(proxy_id)
             cache_fingerprint = online_script_cache_fingerprint()
             source_fingerprint = online_script_source_fingerprint()
+            mark_attempted()
             info = claim_online_refresh_retry(
                 original_request_id, proxy_id, request_id, cache_fingerprint, source_fingerprint,
             )
@@ -302,6 +311,7 @@ def _confirm_online_refresh_result_locked(request_id):
         with ONLINE_REFRESH_LOCK:
             cache_fingerprint = online_script_cache_fingerprint()
             source_fingerprint = online_script_source_fingerprint()
+            mark_attempted()
             info = confirm_online_refresh_result(request_id, cache_fingerprint, source_fingerprint)
     except ValueError as exc:
         return {"ok": False, "status": "参数错误", "error": str(exc), "request_id": request_id}, 400
@@ -321,6 +331,7 @@ def _confirm_online_refresh_result_locked(request_id):
 @_claim_refresh_operation
 def _recover_online_refresh(request_id):
     try:
+        mark_attempted()
         info = recover_online_refresh_receipt(request_id)
     except ValueError as exc:
         return {"ok": False, "request_id": request_id, "error": str(exc)}, 400
@@ -339,6 +350,15 @@ def _recover_online_refresh(request_id):
 @bp.route("/api/online-scripts/refresh-recover/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_refresh_recover(request_id):
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if "record_result" in data:
+        return recorded_action("refresh_recover", data, request_id,
+            lambda: _recover_online_refresh(request_id))
+    recorded = reject_recorded_request(data)
+    if recorded is not None:
+        return recorded
     payload, status_code = _recover_online_refresh(request_id)
     return jsonify(payload), status_code
 
@@ -480,8 +500,15 @@ def api_online_refresh_task_link_failures(request_id):
 @bp.route("/api/online-scripts/refresh-retry/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_refresh_retry(request_id):
-    data = request.get_json(silent=True) if request.is_json else request.form
-    data = data or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if "record_result" in data:
+        return recorded_action("refresh_retry", data, request_id,
+            lambda: _submit_online_refresh_retry(request_id, data.get("proxy_id"), data.get("request_id")))
+    recorded = reject_recorded_request(data)
+    if recorded is not None:
+        return recorded
     payload, status_code = _submit_online_refresh_retry(
         request_id,
         str(data.get("proxy_id", "") or "").strip(),
@@ -532,6 +559,15 @@ def online_refresh_retry(request_id):
 @bp.route("/api/online-scripts/refresh-confirm/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_refresh_confirm(request_id):
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if "record_result" in data:
+        return recorded_action("refresh_confirm", data, request_id,
+            lambda: _confirm_online_refresh_result(request_id))
+    recorded = reject_recorded_request(data)
+    if recorded is not None:
+        return recorded
     payload, status_code = _confirm_online_refresh_result(request_id)
     return jsonify(payload), status_code
 
@@ -589,8 +625,15 @@ def api_online_refresh_status_for_request(request_id):
 @bp.route("/api/online-scripts/refresh", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_refresh():
-    data = request.get_json(silent=True) if request.is_json else request.form
-    data = data or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if "record_result" in data:
+        return recorded_action("refresh", data, None,
+            lambda: _submit_online_refresh(data.get("proxy_id"), data.get("request_id")))
+    recorded = reject_recorded_request(data)
+    if recorded is not None:
+        return recorded
     payload, status_code = _submit_online_refresh(
         str(data.get("proxy_id", "") or "").strip(),
         data.get("request_id", ""),

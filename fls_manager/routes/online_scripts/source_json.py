@@ -5,6 +5,8 @@ from ._common import *
 
 from ...directory_jobs import directory_job_operation
 from ...online_scripts.source_coordination import source_cache_transaction
+from ...action_receipts import _unique
+from .native_source_actions import mark_attempted, recorded_action, reject_recorded_request
 
 SOURCE_CACHE_MAX_BYTES = 4 * 1024 * 1024
 SOURCE_REQUEST_MAX_BYTES = 8 * 1024 * 1024
@@ -48,11 +50,20 @@ def api_online_scripts_source():
     if len(raw_body) > SOURCE_REQUEST_MAX_BYTES:
         return _source_json_response({"ok": False, "msg": "在线脚本源请求超过 8 MiB 限制"}, 413)
     try:
-        data = json.loads(raw_body) if request.is_json else None
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        data = json.loads(raw_body, object_pairs_hook=_unique) if request.is_json else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         return _source_json_response({"ok": False, "msg": "请求必须为 JSON 对象"}, 400)
+    if "record_result" in data:
+        return recorded_action("source_save", data, None, lambda: _save_source_json(data))
+    recorded = reject_recorded_request(data)
+    if recorded is not None:
+        return recorded
+    return _save_source_json(data)
+
+
+def _save_source_json(data):
     submitted_text = data.get("json_text")
     revision = data.get("cache_revision")
     if not isinstance(submitted_text, str):
@@ -95,6 +106,7 @@ def api_online_scripts_source():
         except (TypeError, ValueError, RuntimeError, UnicodeEncodeError):
             return _source_json_response({"ok": False, "msg": "在线脚本源 JSON 无效，未保存"}, 400)
         try:
+            mark_attempted()
             save_online_script_cache(items)
             saved_text = read_cache_text(strict=True)
         except Exception:
