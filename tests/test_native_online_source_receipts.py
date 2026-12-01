@@ -275,6 +275,31 @@ class NativeOnlineSourceReceiptTests(unittest.TestCase):
                 self.assertEqual(web.status_code, 409, web.get_data(as_text=True)[:1000])
                 self.assertEqual((root / ".online_source_requests" / (self.request_id + ".json")).read_bytes(), raw)
 
+    def test_legacy_web_preserves_corrupt_original_without_retry_or_claiming_not_started(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry), isolated_app() as (app, root):
+                from fls_manager import online_source_actions as actions
+                from fls_manager.routes.online_scripts import refresh
+                body = {"request_id": self.request_id, "record_result": True, "proxy_id": ""}
+                actions.prepare(self.request_id, "refresh_retry" if retry else "refresh",
+                    self.original_id if retry else None, body, app.secret_key)
+                path = root / ".online_source_requests" / (self.request_id + ".json")
+                corrupt = b'{"private":"fixture corrupt original"}'
+                path.write_bytes(corrupt)
+                endpoint = "/online-scripts/" + ("refresh-retry/" + self.original_id if retry else "refresh")
+                form = {"retry_request_id" if retry else "request_id": self.request_id, "proxy_id": ""}
+                with patch.object(refresh, "reserve_online_refresh", side_effect=AssertionError("reserve")), \
+                        patch.object(refresh, "start_refresh_thread", side_effect=AssertionError("launch")):
+                    result = app.test_client().post(endpoint, data=form, headers={"X-Token": TOKEN})
+                self.assertEqual(result.status_code, 503)
+                html = result.get_data(as_text=True)
+                self.assertIn("结果仍未知", html)
+                self.assertNotIn("同步未启动", html)
+                self.assertNotIn("重试未启动", html)
+                self.assertNotIn('action="/online-scripts/refresh"', html)
+                self.assertNotIn("fixture corrupt original", html)
+                self.assertEqual(path.read_bytes(), corrupt)
+
     def test_legacy_refresh_with_same_id_is_not_claimed_as_new_admission(self):
         with isolated_app() as (app, _):
             from fls_manager.routes.online_scripts import refresh

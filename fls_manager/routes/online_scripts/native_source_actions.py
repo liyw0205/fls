@@ -50,8 +50,11 @@ def reject_recorded_request(body):
     except SourceActionError as exc:
         if exc.status == 404:
             return None
-        return response({"ok": False, "code": exc.code}, exc.status)
+        return response({"ok": False, "code": exc.code, "request_id": request_id,
+            "original_result_required": True,
+            "error": "该请求的原结果暂时无法读取，结果仍未知；请保留原请求 ID，不会重新执行"}, exc.status)
     return response({"ok": False, "code": "source_request_recorded",
+        "request_id": request_id, "original_result_required": True,
         "error": "该请求已有独立原结果，请查询原请求，不会重复执行"}, 409)
 
 

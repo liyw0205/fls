@@ -39,6 +39,9 @@ APP 接入、真实 HTTP 重建点击和最终配对仍须独立验证，不因�
 当前源或刷新 helper；输入或关联不同返回 409。旧 API/Web 刷新和重试也拒绝复用
 已有独立回执的 ID。APP 已经尝试的 ID 只能 GET；禁止通过重复 PUT/POST 恢复。
 
+旧 Web 刷新/重试遇到已登记或损坏回执时保留原 ID，显示原结果待查询；
+不可读返回原 503，不显示未启动，也不提供重新同步表单，不覆盖损坏记录。
+
 ## 八字段回执
 
 `request_id`, `kind: "online_script_source"`, `action`, `state`, `status`,

@@ -406,7 +406,7 @@ def online_scripts_refresh():
         ), status_code
     if not payload["ok"]:
         retry_form = ""
-        if status_code != 409:
+        if status_code != 409 and not payload.get("original_result_required"):
             retry_form = f'''
 <form class="inline-form" method="post" action="/online-scripts/refresh">
     <input type="hidden" name="request_id" value="{h(payload.get("request_id", ""))}">
@@ -414,7 +414,7 @@ def online_scripts_refresh():
     <button class="btn btn-primary" type="submit">重新同步在线脚本源</button>
 </form>'''
         body = page_header_card(
-            "在线脚本源同步未启动",
+            "在线脚本源原结果待查询" if payload.get("original_result_required") else "在线脚本源同步未启动",
             help_html=h(payload["error"]),
             actions_html=retry_form + '<a class="btn btn-gray" href="/online-scripts#online-status">查看同步状态</a>',
         )
@@ -529,7 +529,7 @@ def online_refresh_retry(request_id):
             "在线脚本源重试",
             "online_scripts",
             page_header_card(
-                "在线脚本源重试未启动",
+                "在线脚本源原结果待查询" if payload.get("original_result_required") else "在线脚本源重试未启动",
                 help_html=h(payload.get("error") or "重试失败"),
                 actions_html=(
                     f'<a class="btn btn-gray" href="/online-scripts?refresh_request_id={h(request_id)}#onlineRefreshHistory">返回原刷新记录</a>'
