@@ -61,6 +61,39 @@ class NativeSourceJobsTests(unittest.TestCase):
             self.assertEqual(client.get(self.prefix + "/" + "a" * 32, headers=self.headers).status_code, 404)
             self.assertEqual(before, {str(path.relative_to(root)) for path in root.rglob("*")})
 
+    def test_detail_separates_signed_checkpoint_from_current_owner_without_git_or_writes(self):
+        with isolated_app() as (app, root):
+            from fls_manager import source_jobs as jobs
+            before, _ = source_tests.SafeSourceUpdateTests().repository(root)
+            client = app.test_client()
+            save = jobs._save
+
+            def lose_terminal(row):
+                if row["status"] == "succeeded":
+                    raise OSError("effect completed but terminal checkpoint not saved")
+                save(row)
+
+            with patch.object(jobs, "_save", side_effect=lose_terminal):
+                self.assertEqual(self.post(client, self.body(before)).status_code, 202)
+                observed = self.wait(client, "a" * 32)
+            self.assertEqual(observed["status"], "unknown")
+            self.assertEqual(observed["checkpoint"], {"version": 1, "status": "running", "error_code": ""})
+            snapshot = {path.name: path.read_bytes() for path in jobs.STORE.iterdir()}
+            with patch.object(jobs.source_update.SourceOperation, "run_git", side_effect=AssertionError("GET ran Git")), \
+                    patch.object(jobs, "_save", side_effect=AssertionError("GET saved a record")), \
+                    patch.object(jobs.threading.Thread, "start", side_effect=AssertionError("GET dispatched")):
+                for owner in (True, False):
+                    with patch.object(jobs, "_held", return_value=owner):
+                        response = client.get(self.prefix + "/" + "a" * 32, headers=self.headers)
+                    self.assertEqual(response.status_code, 200, response.json)
+                    job = response.json["job"]
+                    self.assertEqual(job["checkpoint"], observed["checkpoint"])
+                    self.assertEqual(job["status"], "running" if owner else "unknown")
+                    self.assertEqual(job["events"][-1]["stage"], "refreshed")
+                    self.assertEqual(job["after"], "")
+                    self.assertFalse(job["runtime_applied"])
+            self.assertEqual(snapshot, {path.name: path.read_bytes() for path in jobs.STORE.iterdir()})
+
     def body(self, before, after=None, request_id="a" * 32):
         return {"request_id": request_id, "action": "update" if after else "refresh",
                 "expected_head": before, **({"target": after, "confirm": True} if after else {})}

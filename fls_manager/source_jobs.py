@@ -239,16 +239,19 @@ def _held(path):
     return active
 
 
-def _public(row):
+def _public(row, *, checkpoint=False):
     owner = _held(STORE / ("owner-" + row["request_id"] + ".lock"))
     active = _held(BASE_DIR / ".source-maintenance-gates" / (row["gate_id"] + ".lock"))
     status, error = row["status"], row["error_code"]
     if status in {"accepted", "running"} and not owner:
         status, error = "unknown", "source_interrupted"
-    return {key: row[key] for key in ("request_id", "action", "expected_head", "target", "created_at", "updated_at", "after", "events")} | {
+    result = {key: row[key] for key in ("request_id", "action", "expected_head", "target", "created_at", "updated_at", "after", "events")} | {
         "status": status, "error_code": error, "message": MESSAGES.get(error, ""),
         "owner_active": owner, "resources_active": active, "runtime_applied": False,
     }
+    if checkpoint:
+        result["checkpoint"] = {"version": 1, "status": row["status"], "error_code": row["error_code"]}
+    return result
 
 
 def get_job(request_id):
@@ -256,7 +259,7 @@ def get_job(request_id):
         row = _read(request_id)
         if row is None:
             raise SourceJobError("source_job_not_found", 404)
-        return _public(row)
+        return _public(row, checkpoint=True)
 
 
 def list_jobs(*, limit=25, offset=0):
