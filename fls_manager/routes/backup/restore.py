@@ -712,45 +712,58 @@ def api_backup_restore_request(request_id):
     return jsonify(_attach_restore_archive_maintenance(payload, maintenance)), status
 
 
-def _ack_restore_archive_maintenance(event_id):
+def _ack_restore_archive_maintenance(event_id, *, action_context=None):
+    def unchanged():
+        return {"ok": True, "cleared": True, "maintenance": None,
+                **({"code": "legacy_result_unavailable"} if action_context is not None else {})}, 200
+
     if not re.fullmatch(r"[a-f0-9]{32}", event_id or ""):
         return {"ok": False, "msg": "恢复维护事件标识无效"}, 400
     try:
         with storage_transaction(live_data=False), BACKUP_RESTORE_REQUEST_LOCK, _restore_archive_process_lock():
             state = _read_restore_archive_maintenance_state()
             if state is None:
-                return {"ok": True, "cleared": True, "maintenance": None}, 200
+                return unchanged()
             if state["event_id"] != event_id:
                 payload = _attach_restore_archive_maintenance(
                     {"ok": False, "msg": "恢复维护状态已变化，请重新核对历史"}, state,
                 )
+                if action_context is not None:
+                    payload["code"] = "archive_maintenance_changed"
                 return payload, 409
             if state.get("acknowledged"):
                 _sync_restore_archive_directory()
-                return {"ok": True, "cleared": True, "maintenance": None}, 200
+                return unchanged()
 
             _read_restore_archive_index(require_redundancy=True)
             state = _read_restore_archive_maintenance_state()
             if state is None:
-                return {"ok": True, "cleared": True, "maintenance": None}, 200
+                return unchanged()
             if state["event_id"] != event_id:
                 payload = _attach_restore_archive_maintenance(
                     {"ok": False, "msg": "恢复维护状态已变化，请重新核对历史"}, state,
                 )
+                if action_context is not None:
+                    payload["code"] = "archive_maintenance_changed"
                 return payload, 409
             if state["required"]:
                 payload = {"ok": False, "msg": "恢复归档仍待维护，不能清除提示"}
+                if action_context is not None:
+                    payload["code"] = "archive_maintenance_required"
                 return _attach_restore_archive_maintenance(payload, state), 409
 
             acknowledged = dict(state, acknowledged=True)
             _write_restore_archive_maintenance_state(acknowledged)
-            return {"ok": True, "cleared": True, "maintenance": None}, 200
+            return {"ok": True, "cleared": True, "maintenance": None,
+                    **({"action_outcome": "archive_maintenance_acknowledged"} if action_context is not None else {})}, 200
     except Exception:
         payload = _attach_current_restore_archive_maintenance(
             {"ok": False, "msg": "恢复维护确认尚未持久核实；原恢复请求与目录未更改，可重试确认"},
         )
+        if action_context is not None:
+            return payload, 503
         if payload.get("maintenance") is None and not payload.get("maintenance_error"):
-            return {"ok": True, "cleared": True, "maintenance": None}, 200
+            return unchanged()
         return payload, 503
 
 

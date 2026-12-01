@@ -25,10 +25,12 @@ ACTIONS = ("create", "delete", "cancel")
 PREFLIGHT_ACTIONS = ("upload", "cancel")
 RESTORE_ACTIONS = ("submit", "resolve", "recover_directories")
 FOLLOWUP_ACTIONS = ("reload_scheduler", "install_dependencies", "cleanup_dependencies")
+MAINTENANCE_ACTIONS = ("cleanup_dependencies", "recover_directories", "finalize_directories", "acknowledge_archive")
 _FIELDS = {"version", "request_id", "action", "intent", "state", "status", "job_id", "code"}
 _PREFLIGHT_FIELDS = (_FIELDS - {"job_id"}) | {"preflight_id"}
 _RESTORE_FIELDS = (_FIELDS - {"job_id"}) | {"restore_id"}
 _FOLLOWUP_FIELDS = _RESTORE_FIELDS | {"operation_id"}
+_MAINTENANCE_FIELDS = _FOLLOWUP_FIELDS | {"event_id"}
 _OUTCOMES = {
     "create": {("accepted", "backup_submitted"), ("rejected", "busy")},
     "delete": {("completed", "deleted"), ("failed", "not_deleted"),
@@ -83,6 +85,23 @@ _FOLLOWUP_OUTCOMES = {
         ("rejected", "restore_busy"), ("rejected", "dependency_busy"),
     },
 }
+_MAINTENANCE_OUTCOMES = {
+    "cleanup_dependencies": {
+        ("accepted", "dependency_maintenance_requested"), ("completed", "dependency_evidence_finalized"),
+    } | {("rejected", code) for code in (
+        "dependency_evidence_not_found", "dependency_evidence_changed", "dependency_cleanup_blocked", "restore_busy",
+    )},
+    "recover_directories": {("completed", "directories_rolled_back")} | {("rejected", code) for code in (
+        "restore_still_active", "directory_evidence_not_found", "directory_evidence_changed",
+        "restore_receipt_available", "directory_finalization_started",
+    )},
+    "finalize_directories": {("completed", "directory_evidence_finalized")} | {("rejected", code) for code in (
+        "restore_still_active", "directory_evidence_not_found", "directory_evidence_changed", "directory_finalization_blocked",
+    )},
+    "acknowledge_archive": {("completed", "archive_maintenance_acknowledged")} | {("rejected", code) for code in (
+        "archive_maintenance_changed", "archive_maintenance_required",
+    )},
+}
 _LOCK = threading.Lock()
 
 
@@ -106,6 +125,14 @@ def valid_job_id(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
 
 
+def _valid_maintenance_targets(request_id, action, restore_id, operation_id, event_id):
+    if action == "acknowledge_archive":
+        return restore_id is None and operation_id is None and valid_id(event_id) and event_id != request_id
+    return (valid_id(restore_id) and restore_id != request_id and event_id is None
+            and (valid_id(operation_id) and operation_id != request_id if action == "cleanup_dependencies"
+                 else operation_id is None))
+
+
 def _encoded(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
 
@@ -119,20 +146,24 @@ def _signature(value, key, domain):
 
 def _validate(row):
     version = row.get("version") if isinstance(row, dict) else None
-    if type(version) is not int or version not in (1, 2, 3, 4):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5):
         raise ValueError("invalid backup action version")
     fields, actions, outcomes = {
         1: (_FIELDS, ACTIONS, _OUTCOMES),
         2: (_PREFLIGHT_FIELDS, PREFLIGHT_ACTIONS, _PREFLIGHT_OUTCOMES),
         3: (_RESTORE_FIELDS, RESTORE_ACTIONS, _RESTORE_OUTCOMES),
         4: (_FOLLOWUP_FIELDS, FOLLOWUP_ACTIONS, _FOLLOWUP_OUTCOMES),
+        5: (_MAINTENANCE_FIELDS, MAINTENANCE_ACTIONS, _MAINTENANCE_OUTCOMES),
     }[version]
     if (set(row) != fields
             or not valid_id(row["request_id"]) or row["action"] not in actions
             or not isinstance(row["intent"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["intent"])):
         raise ValueError("invalid backup action schema")
     action = row["action"]
-    if version == 4:
+    if version == 5:
+        if not _valid_maintenance_targets(row["request_id"], action, row["restore_id"], row["operation_id"], row["event_id"]):
+            raise ValueError("invalid maintenance action target binding")
+    elif version == 4:
         if (not valid_id(row["restore_id"]) or row["restore_id"] == row["request_id"]
                 or not valid_id(row["operation_id"])
                 or (action == "cleanup_dependencies") != (row["operation_id"] != row["request_id"])):
@@ -158,7 +189,7 @@ def _validate(row):
 
 
 def _domain(version, purpose):
-    return {1: b"", 2: b"preflight-", 3: b"restore-", 4: b"followup-"}[version] + purpose
+    return {1: b"", 2: b"preflight-", 3: b"restore-", 4: b"followup-", 5: b"maintenance-"}[version] + purpose
 
 
 def _path(request_id):
@@ -271,11 +302,13 @@ def _locked():
 
 def public_receipt(row):
     kind, target = {1: ("backup", "job_id"), 2: ("backup_preflight", "preflight_id"),
-                    3: ("backup_restore", "restore_id"), 4: ("backup_followup", "restore_id")}[row["version"]]
+                    3: ("backup_restore", "restore_id"), 4: ("backup_followup", "restore_id"),
+                    5: ("backup_maintenance", "restore_id")}[row["version"]]
     return {"request_id": row["request_id"], "kind": kind, "action": row["action"],
             "state": "unknown" if row["state"] == "prepared" else "recorded",
             "status": row["status"], target: row[target], "code": row["code"],
-            **({"operation_id": row["operation_id"]} if row["version"] == 4 else {})}
+            **({"operation_id": row["operation_id"]} if row["version"] in (4, 5) else {}),
+            **({"event_id": row["event_id"]} if row["version"] == 5 else {})}
 
 
 def original_result(request_id, key):
@@ -292,6 +325,10 @@ def restore_original_result(request_id, key):
 
 def followup_original_result(request_id, key):
     return _original_result(request_id, key, version=4)
+
+
+def maintenance_original_result(request_id, key):
+    return _original_result(request_id, key, version=5)
 
 
 def _original_result(request_id, key, *, version):
@@ -337,13 +374,23 @@ def prepare_followup(request_id, action, data, key, *, restore_id, operation_id)
                     target=restore_id, operation_id=operation_id)
 
 
-def _prepare(request_id, action, data, key, *, version, target_name, target, operation_id=None):
+def prepare_maintenance(request_id, action, data, key, *, restore_id=None, operation_id=None, event_id=None):
+    if (action not in MAINTENANCE_ACTIONS
+            or not _valid_maintenance_targets(request_id, action, restore_id, operation_id, event_id)):
+        raise BackupActionError("invalid_maintenance_action", 400)
+    return _prepare(request_id, action, data, key, version=5, target_name="restore_id",
+                    target=restore_id, operation_id=operation_id, event_id=event_id)
+
+
+def _prepare(request_id, action, data, key, *, version, target_name, target, operation_id=None, event_id=None):
     path = _path(request_id)
     with _locked():
         domain = _domain(version, b"intent")
         targets = {target_name: target}
-        if version == 4:
+        if version in (4, 5):
             targets["operation_id"] = operation_id
+        if version == 5:
+            targets["event_id"] = event_id
         intent = _signature({"action": action, "input": data, **targets}, key, domain)
         try:
             row = _read(request_id, key)

@@ -2436,15 +2436,87 @@ def api_backup_native_directory_maintenance_item(request_id):
         return _error("directory_maintenance_unavailable", "目录现场无法读取；现有证据保留", 503)
 
 
+@bp.get(NATIVE_PREFIX + "/maintenance-action-capabilities")
+def api_backup_native_maintenance_action_capabilities():
+    if request.args:
+        return _response({"ok": False, "code": "invalid_backup_query"}, 400)
+    return _response({"ok": True, "capabilities": {
+        "version": 1, "original_results": True, "actions": list(backup_actions.MAINTENANCE_ACTIONS),
+        "max_records": backup_actions.MAX_RECORDS, "max_record_bytes": backup_actions.MAX_RECORD_BYTES,
+        "automatic_expiry": False}})
+
+
+@bp.get(NATIVE_PREFIX + "/maintenance-action-requests/<request_id>")
+def api_backup_native_maintenance_original_result(request_id):
+    try:
+        if request.args:
+            raise backup_actions.BackupActionError("invalid_backup_query", 400)
+        return _response({"ok": True, "receipt": backup_actions.maintenance_original_result(request_id, current_app.secret_key)})
+    except backup_actions.BackupActionError as exc:
+        return _response({"ok": False, "code": exc.code}, exc.status)
+
+
+def _recorded_maintenance_action(action, target_id, body, *, operation_id=None):
+    context = None
+    try:
+        fields = {"request_id", "record_result"}
+        if action != "acknowledge_archive":
+            fields |= {"confirm", "version"}
+        if (set(body) != fields or body["record_result"] is not True or request.args
+                or not backup_actions.valid_id(request.headers.get("X-FLS-Installation"))):
+            raise backup_actions.BackupActionError("invalid_maintenance_body", 400)
+        data = {key: value for key, value in body.items() if key != "record_result"}
+        context, created = backup_actions.prepare_maintenance(
+            body["request_id"], action, data, current_app.secret_key,
+            restore_id=None if action == "acknowledge_archive" else target_id,
+            operation_id=operation_id, event_id=target_id if action == "acknowledge_archive" else None,
+        )
+        if not created:
+            return _preflight_action_response(context)
+        if action == "cleanup_dependencies":
+            response = _cleanup_orphan_dependency(target_id, operation_id, data, action_context=context)
+        elif action == "recover_directories":
+            response = _recover_orphan_directory(target_id, data, action_context=context)
+        elif action == "finalize_directories":
+            response = _finalize_orphan_directory(target_id, data, action_context=context)
+        else:
+            from . import restore as legacy_restore
+            payload, status = legacy_restore._ack_restore_archive_maintenance(target_id, action_context=context)
+            response = _response(payload, status)
+        payload = response.get_json()
+        outcome, code = payload.get("action_outcome"), payload.get("code")
+        if outcome is not None:
+            backup_actions.finish(context, "accepted" if outcome == "dependency_maintenance_requested" else "completed", outcome)
+        elif code == "legacy_result_unavailable":
+            backup_actions.finish(context, "unknown", code)
+        elif ("rejected", code) in backup_actions._MAINTENANCE_OUTCOMES[action]:
+            backup_actions.finish(context, "rejected", code)
+        return _preflight_action_response(context, response.status_code)
+    except backup_actions.BackupActionError as exc:
+        return _preflight_action_response(context, exc.status, code=exc.code)
+    except PanelStorageBusy:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return _preflight_action_response(context, 503, code="maintenance_action_unknown")
+
+
 @bp.route(NATIVE_PREFIX + "/directory-maintenance/<request_id>/recover", methods=["POST"])
 def api_backup_native_recover_orphan_directory(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "目录现场标识无效", 400)
-    body, error = _json_body({"confirm", "version"}, {"confirm", "version"})
+    body, error = _json_body({"confirm", "version", "request_id", "record_result"}, {"confirm", "version"})
     if error:
         return error
     if body["confirm"] is not True or not isinstance(body["version"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["version"]):
         return _error("invalid_confirmation", "必须确认当前版本的目录现场", 400)
+    if "record_result" in body:
+        return _recorded_maintenance_action("recover_directories", request_id, body)
+    if "request_id" in body:
+        return _error("invalid_maintenance_body", "现场维护字段无效", 400)
+    return _recover_orphan_directory(request_id, body)
+
+
+def _recover_orphan_directory(request_id, body, *, action_context=None):
     fd = None
     with RESTORE_LOCK:
         try:
@@ -2464,8 +2536,12 @@ def api_backup_native_recover_orphan_directory(request_id):
                     return _error("restore_receipt_available", "原恢复回执可读，请在原恢复请求中处理目录现场", 409)
                 if not payload["recover_allowed"]:
                     return _error("directory_finalization_started", "目录现场已进入结束流程，请查询原现场", 409)
-                backup_commit.recover(backup.BASE_DIR, request_id)
+                outcome = backup_commit.recover(backup.BASE_DIR, request_id)
                 # Receipt metadata is missing: keep all copies and the write gate.
+                if action_context is not None:
+                    if payload["state"] == "prepared" and outcome == "not_applied":
+                        return _response({"ok": True, "action_outcome": "directories_rolled_back"})
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 return _response({"ok": True, "directory": _directory_maintenance_payload(request_id, active=False)})
         except (OSError, RuntimeError, ValueError):
             return _error("directory_recovery_unavailable", "目录现场尚未核对完成；记录和副本保留，请查询原现场", 503)
@@ -2477,11 +2553,19 @@ def api_backup_native_recover_orphan_directory(request_id):
 def api_backup_native_finalize_orphan_directory(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id", "目录现场标识无效", 400)
-    body, error = _json_body({"confirm", "version"}, {"confirm", "version"})
+    body, error = _json_body({"confirm", "version", "request_id", "record_result"}, {"confirm", "version"})
     if error:
         return error
     if body["confirm"] is not True or not isinstance(body["version"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["version"]):
         return _error("invalid_confirmation", "必须确认当前版本的目录现场", 400)
+    if "record_result" in body:
+        return _recorded_maintenance_action("finalize_directories", request_id, body)
+    if "request_id" in body:
+        return _error("invalid_maintenance_body", "现场维护字段无效", 400)
+    return _finalize_orphan_directory(request_id, body)
+
+
+def _finalize_orphan_directory(request_id, body, *, action_context=None):
     fd = None
     with RESTORE_LOCK:
         try:
@@ -2499,6 +2583,8 @@ def api_backup_native_finalize_orphan_directory(request_id):
                 if body["version"] not in (payload["version"], intent["confirmation_version"] if intent else payload["version"]):
                     return _error("directory_evidence_changed", "目录现场或原回执已变化，请重新查询并确认", 409)
                 if payload["state"] == "finalized":
+                    if action_context is not None:
+                        return _response({"ok": True, "code": "legacy_result_unavailable"})
                     return _response({"ok": True, "directory": payload})
                 if not payload["finalize_allowed"]:
                     return _error("directory_finalization_blocked", "须先核对目录结果，且原回执和依赖现场不能存在未处理冲突", 409)
@@ -2508,6 +2594,8 @@ def api_backup_native_finalize_orphan_directory(request_id):
                         backup.BASE_DIR, request_id, backup_commit.read(backup.BASE_DIR, request_id), receipt, body["version"],
                     )
                 directory_evidence.finalize(backup.BASE_DIR, request_id, receipt)
+                if action_context is not None:
+                    return _response({"ok": True, "action_outcome": "directory_evidence_finalized"})
                 return _response({"ok": True, "directory": _directory_maintenance_payload(request_id, active=False)})
         except (OSError, RuntimeError, ValueError):
             return _error("directory_finalization_unavailable", "现场结束尚未确认；原证据保留，请查询原现场", 503)
@@ -2540,9 +2628,13 @@ def api_backup_native_restore_maintenance():
 
 @bp.route(NATIVE_PREFIX + "/restore-maintenance/<event_id>/ack", methods=["POST"])
 def api_backup_native_ack_restore_maintenance(event_id):
-    body, error = _json_body(set(), set())
+    body, error = _json_body({"request_id", "record_result"}, set())
     if error:
         return error
+    if "record_result" in body:
+        return _recorded_maintenance_action("acknowledge_archive", event_id, body)
+    if body:
+        return _error("invalid_maintenance_body", "现场维护字段无效", 400)
     from . import restore as legacy_restore
     payload, status = legacy_restore._ack_restore_archive_maintenance(event_id)
     return _response(payload, status)
@@ -3179,11 +3271,19 @@ def _run_orphan_dependency_cleanup(app, request_id, entry, intent):
 def api_backup_native_cleanup_orphan_dependency(request_id, operation_id):
     if any(REQUEST_ID_RE.fullmatch(value) is None for value in (request_id, operation_id)):
         return _error("invalid_request_id", "依赖现场标识无效", 400)
-    body, error = _json_body({"confirm", "version"}, {"confirm", "version"})
+    body, error = _json_body({"confirm", "version", "request_id", "record_result"}, {"confirm", "version"})
     if error:
         return error
     if body["confirm"] is not True or not isinstance(body["version"], str) or re.fullmatch(r"[a-f0-9]{64}", body["version"]) is None:
         return _error("invalid_confirmation", "必须明确确认当前版本的依赖现场", 400)
+    if "record_result" in body:
+        return _recorded_maintenance_action("cleanup_dependencies", request_id, body, operation_id=operation_id)
+    if "request_id" in body:
+        return _error("invalid_maintenance_body", "现场维护字段无效", 400)
+    return _cleanup_orphan_dependency(request_id, operation_id, body)
+
+
+def _cleanup_orphan_dependency(request_id, operation_id, body, *, action_context=None):
     fd = None
     entry = None
     try:
@@ -3193,6 +3293,8 @@ def api_backup_native_cleanup_orphan_dependency(request_id, operation_id):
                 return _error("dependency_evidence_not_found", "没有可核验的独立依赖证据", 404)
             previous = dependency_maintenance.read(backup.BASE_DIR, request_id, operation_id)
             if payload["state"] == "finalized" and body["version"] in (payload["version"], previous["confirmation_version"]):
+                if action_context is not None:
+                    return _response({"ok": True, "code": "legacy_result_unavailable"})
                 return _response({"ok": True, "dependency": payload})
             if payload["version"] != body["version"]:
                 return _error("dependency_evidence_changed", "依赖现场已变化，请重新查询并确认", 409)
@@ -3225,9 +3327,13 @@ def api_backup_native_cleanup_orphan_dependency(request_id, operation_id):
                 _release_process_lease(entry["lease_fd"])
                 entry["lease_fd"] = None
                 fd = None
+                if action_context is not None:
+                    return _response({"ok": True, "action_outcome": "dependency_evidence_finalized"})
                 return _response({"ok": True, "dependency": _dependency_maintenance_payload(request_id, operation_id)})
             intent = dependency_maintenance.request_cleanup(backup.BASE_DIR, evidence, receipt, body["version"])
             if entry is None:
+                if action_context is not None:
+                    return _response({"ok": True, "action_outcome": "dependency_maintenance_requested"}, 202)
                 return _response({"ok": True, "dependency": _dependency_maintenance_payload(request_id, operation_id)}, 202)
             _mark_restore_lease(entry["lease_fd"], request_id, "dependency-cleanup-active", operation_id)
             RESTORE_DEPENDENCY_CLEANUP[request_id] = entry
@@ -3248,7 +3354,11 @@ def api_backup_native_cleanup_orphan_dependency(request_id, operation_id):
                 except (OSError, RuntimeError, ValueError):
                     pass
             _start_dependency_cleanup_owner(app, request_id, entry)
+            if action_context is not None:
+                return _response({"ok": False, "action_outcome": "dependency_maintenance_requested"}, 503)
             return _error("dependency_cleanup_unavailable", "清理未启动；保留原占用，请查询原现场", 503)
+        if action_context is not None:
+            return _response({"ok": True, "action_outcome": "dependency_maintenance_requested"}, 202)
         return _response({"ok": True, "dependency": _dependency_maintenance_payload(request_id, operation_id)}, 202)
     except (OSError, RuntimeError, ValueError):
         return _error("dependency_cleanup_unavailable", "清理尚未确认，原证据与占用保留，请查询原现场", 503)
