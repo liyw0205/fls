@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -475,32 +476,124 @@ class DirectoryProcessTests(unittest.TestCase):
                     os.close(parent_fd)
             self.assert_lease_available(base)
 
+    def test_paused_owner_waits_for_complete_readiness_line(self):
+        with tempfile.TemporaryDirectory(prefix="fls-owner-handshake-") as workspace:
+            prefix_ready = Path(workspace) / "prefix-ready"
+            finish_line = Path(workspace) / "finish-line"
+            owner = (
+                "import pathlib,sys,time\n"
+                "sys.stdout.write('OWNER_READY {\"children\":');sys.stdout.flush()\n"
+                f"pathlib.Path({str(prefix_ready)!r}).touch()\n"
+                f"while not pathlib.Path({str(finish_line)!r}).exists():time.sleep(0.01)\n"
+                "sys.stdout.write(' []}\\n');sys.stdout.flush()\n"
+                "sys.stdin.readline()\n"
+            )
+            delay = time.sleep
+            observations = 0
+
+            def observe_fragment(seconds):
+                nonlocal observations
+                observations += 1
+                if observations == 1:
+                    deadline = time.monotonic() + 5
+                    while not prefix_ready.exists() and time.monotonic() < deadline:
+                        delay(0.01)
+                    self.assertTrue(prefix_ready.exists(), "owner did not publish its fragment")
+                else:
+                    finish_line.touch()
+                delay(seconds)
+
+            with patch.object(time, "sleep", side_effect=observe_fragment):
+                with self.paused_owner(owner) as (process, ready):
+                    self.assertIsNone(process.poll())
+                    self.assertEqual(ready, {"children": []})
+                    self.assertTrue(finish_line.exists())
+
+    def test_paused_owner_observation_does_not_reposition_the_writer(self):
+        with tempfile.TemporaryDirectory(prefix="fls-owner-cursor-") as workspace:
+            prefix_ready = Path(workspace) / "prefix-ready"
+            finish_line = Path(workspace) / "finish-line"
+            line_finished = Path(workspace) / "line-finished"
+            owner = (
+                "import pathlib,sys,time\n"
+                "sys.stdout.write('OWNER_READY {\"children\": []}');sys.stdout.flush()\n"
+                f"pathlib.Path({str(prefix_ready)!r}).touch()\n"
+                f"while not pathlib.Path({str(finish_line)!r}).exists():time.sleep(0.01)\n"
+                "sys.stdout.write('\\n');sys.stdout.flush()\n"
+                f"pathlib.Path({str(line_finished)!r}).touch()\n"
+                "sys.stdin.readline()\n"
+            )
+            open_file = io.open
+            case = self
+
+            class ObservedFile:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def __enter__(self):
+                    self.stream.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self.stream.__exit__(*args)
+
+                def seek(self, offset, whence=0):
+                    if finish_line.exists():
+                        return self.stream.seek(offset, whence)
+                    deadline = time.monotonic() + 5
+                    while not prefix_ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    case.assertTrue(prefix_ready.exists(), "owner did not publish its record")
+                    result = self.stream.seek(offset, whence)
+                    # Publish the newline exactly between the observer's seek and read.
+                    finish_line.touch()
+                    while not line_finished.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    case.assertTrue(line_finished.exists(), "owner did not finish its record")
+                    return result
+
+            with patch.object(io, "open", side_effect=lambda *args, **kwargs: ObservedFile(open_file(*args, **kwargs))):
+                with self.paused_owner(owner) as (process, ready):
+                    self.assertIsNone(process.poll())
+                    self.assertEqual(ready, {"children": []})
+
     @contextlib.contextmanager
     def paused_owner(self, code):
-        with tempfile.TemporaryFile(mode="w+b") as output, tempfile.TemporaryFile(mode="w+b") as errors:
-            process = subprocess.Popen(
-                [sys.executable, "-u", "-c", code], stdin=subprocess.PIPE, stdout=output, stderr=errors,
-                text=True, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-            )
-            try:
-                deadline = time.monotonic() + 15
-                ready = None
-                while process.poll() is None and time.monotonic() < deadline:
-                    output.seek(0)
-                    for line in output.read().splitlines():
-                        if line.startswith(b"OWNER_READY "):
-                            ready = json.loads(line[len(b"OWNER_READY "):])
-                            break
-                    if ready is not None:
-                        break
-                    time.sleep(0.01)
-                errors.seek(0)
-                self.assertIsNotNone(ready, errors.read().decode(errors="replace"))
-                yield process, ready
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.communicate(timeout=10)
+        with tempfile.TemporaryDirectory(prefix="fls-owner-output-") as workspace:
+            output_path = Path(workspace) / "stdout"
+            errors_path = Path(workspace) / "stderr"
+            with output_path.open("w+b") as output, errors_path.open("w+b") as errors:
+                process = subprocess.Popen(
+                    [sys.executable, "-u", "-c", code], stdin=subprocess.PIPE, stdout=output, stderr=errors,
+                    text=True, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                )
+                try:
+                    deadline = time.monotonic() + 15
+                    ready = None
+                    observed = b""
+                    # A duplicated inherited handle shares its cursor with the child writer.
+                    with output_path.open("rb") as observation:
+                        while time.monotonic() < deadline:
+                            observation.seek(0)
+                            observed = observation.read()
+                            for line in observed.splitlines(keepends=True):
+                                if line.startswith(b"OWNER_READY ") and line.endswith(b"\n"):
+                                    ready = json.loads(line[len(b"OWNER_READY "):])
+                                    break
+                            if ready is not None or process.poll() is not None:
+                                break
+                            time.sleep(0.01)
+                    self.assertIsNotNone(ready,
+                        f"owner exit={process.poll()}; stdout={observed[-4096:]!r}; "
+                        f"stderr={errors_path.read_bytes()[-4096:]!r}")
+                    yield process, ready
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=10)
 
     def test_panel_owner_hard_exit_reaps_git_tree_before_restore_lease_becomes_available(self):
         with isolated_app() as (_, base):
