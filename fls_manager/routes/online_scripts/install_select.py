@@ -29,6 +29,8 @@ from ...online_scripts.task_import_coordination import (
     TASK_IMPORT_IDENTITIES, TASK_IMPORT_PUBLICATION_LOCK, finish_task_import_request,
     task_import_receipt_transaction,
 )
+from ...online_task_actions import TaskActionError, guard_legacy_submission, mark_attempted, observe, recorded_submission
+from .native_task_actions import read_action_body, recorded_action
 
 
 def _task_import_error(script_id, message, status_code, persisted=False, request_id="", selected_task_indexes=None, enable_task=False, history_full=False):
@@ -169,6 +171,7 @@ def _run_online_task_import(record, item, enable_task, selected_task_indexes, re
             persist_online_task_import_request(record)
 
         try:
+            mark_attempted()
             ok, message = import_task_if_needed(
                 item,
                 log_file=None,
@@ -178,6 +181,7 @@ def _run_online_task_import(record, item, enable_task, selected_task_indexes, re
                 before_publish=before_publish,
             )
         except TaskSchedulerReloadError as exc:
+            observe("scheduler_pending", "published", "failed", "scheduler_reload_failed")
             return _import_failure(
                 record,
                 f"任务已持久化，但调度器重载失败：{exc}。请重新加载调度器，无需重复导入。",
@@ -198,6 +202,10 @@ def _run_online_task_import(record, item, enable_task, selected_task_indexes, re
                 return _import_failure(record, f"任务发布结果无法确认：{exc}。请检查原导入结果，勿重复写入。", 503, state="unknown")
             return _import_failure(record, f"任务导入失败：{exc}。请检查文件权限和磁盘空间后重试。", 500)
 
+        if ok:
+            observe("imported", "published", "applied", "tasks_imported")
+        else:
+            observe("unchanged", "unchanged", "not_attempted", "tasks_already_present")
         message = message or "任务导入已完成"
         _import_record_update(record, "completed", message)
         try:
@@ -227,6 +235,9 @@ def _existing_import_result(record, script_id, data, *, expected_version=""):
     if not record:
         return None
     request_id = record["request_id"]
+    if recorded_submission(request_id):
+        return {"ok": False, "request_id": request_id, "replayed": True,
+                "retry_allowed": False, "code": "legacy_request_exists"}, 409
     identity = {"request_id": request_id, "state": record["state"], "retry_allowed": False,
                 "status_url": f"/online-scripts/import-tasks-status/{request_id}",
                 "state_url": f"/api/online-scripts/import-tasks-status/{request_id}"}
@@ -280,6 +291,11 @@ def _existing_import_result(record, script_id, data, *, expected_version=""):
 def _submit_online_task_import(script_id, data):
     try:
         request_id = _import_request_id(data.get("request_id"))
+        guard_legacy_submission(request_id)
+    except TaskActionError as exc:
+        return {"ok": False, "request_id": request_id, "code": exc.code,
+                "original_result_required": True, "retry_allowed": False,
+                "msg": "原操作已登记或结果不可读，请保留原请求 ID；不会重复导入任务。"}, exc.status
     except ValueError as exc:
         return {"ok": False, "request_id": "", "msg": str(exc), "retry_allowed": False}, 400
     try:
@@ -432,8 +448,12 @@ def online_scripts_import_tasks_only(script_id):
 @bp.route("/api/online-scripts/import-tasks/<script_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_import_tasks_only(script_id):
-    data = request.get_json(silent=True) if request.is_json else request.form
-    data = data or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("import_tasks", data,
+            lambda operation: _submit_online_task_import(script_id, data), script_id=script_id)
     payload, status_code = _submit_online_task_import(script_id, data)
     return jsonify(payload), status_code
 
@@ -576,6 +596,7 @@ def _confirm_task_import(request_id):
         except Exception as exc:
             return {**identity, "ok": False, "state": record["state"], "msg": f"原导入结果无法确认：{exc}"}, 409
         state = "scheduler_pending" if confirmation == "published" else "failed"
+        observe("confirmed", confirmation, "not_attempted", confirmation)
         replayed = record.get("confirmation") == confirmation and record["state"] == state
         receipt_recovered = False
         if not replayed:
@@ -587,6 +608,7 @@ def _confirm_task_import(request_id):
             record.update(confirmation=confirmation, confirmation_source=signature)
             expected_receipt = _task_import_snapshot(record)
             try:
+                mark_attempted()
                 persist_online_task_import_request(record)
             except Exception as exc:
                 try:
@@ -612,6 +634,11 @@ def _confirm_task_import(request_id):
 @bp.route("/api/online-scripts/import-tasks-confirm/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_import_tasks_confirm(request_id):
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("import_confirm", data, _confirm_task_import, original_id=request_id)
     payload, status_code = _confirm_task_import(request_id)
     return jsonify(payload), status_code
 
@@ -629,6 +656,11 @@ def online_scripts_import_tasks_confirm(request_id):
 @bp.route("/api/online-scripts/import-tasks-reload/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_import_tasks_reload(request_id):
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("import_reload", data, _reload_import_scheduler, original_id=request_id)
     payload, status_code = _reload_import_scheduler(request_id)
     return jsonify(payload), status_code
 
@@ -674,9 +706,12 @@ def _reload_import_scheduler(request_id):
                 return {"ok": False, "request_id": request_id, "script_id": record.get("script_id", ""),
                         "msg": f"原任务状态无法复核，未重载调度器：{exc}", "retry_allowed": False}, 409
         original_receipt = _task_import_snapshot(record)
+        publication = "published" if record.get("publication") else "unknown"
         try:
+            mark_attempted()
             reload_scheduler()
         except Exception as exc:
+            observe("scheduler_pending", publication, "failed", "scheduler_reload_failed")
             return {
                 "ok": False,
                 "request_id": request_id,
@@ -688,6 +723,7 @@ def _reload_import_scheduler(request_id):
                 "state_url": f"/api/online-scripts/import-tasks-status/{request_id}",
                 "msg": f"调度器重载失败：{exc}，任务文件保持已保存状态",
             }, 503
+        observe("applied", publication, "applied", "scheduler_applied")
         _import_record_update(record, "completed", "任务已保存，调度器已恢复")
         try:
             persist_online_task_import_request(record)
@@ -747,10 +783,12 @@ def _archive_task_import(request_id, choice):
         if not replayed:
             record.update(archived=True, archived_at=now_str())
             try:
+                mark_attempted()
                 persist_online_task_import_request(record)
             except Exception as exc:
                 return {"ok": False, "request_id": request_id, "retry_allowed": False,
                         "msg": f"归档结果无法确认，请查询原导入请求后重试：{exc}"}, 503
+            observe("archived", "unknown", "not_attempted", "request_archived")
         return {"ok": True, "request_id": request_id, "state": record["state"], "archived": True,
                 "replayed": replayed, "retry_allowed": False, "msg": "原导入请求已归档，任务和调度器未修改。"}, 200
 
@@ -758,7 +796,12 @@ def _archive_task_import(request_id, choice):
 @bp.route("/api/online-scripts/import-tasks-archive/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_import_tasks_archive(request_id):
-    data = (request.get_json(silent=True) if request.is_json else request.form) or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("import_archive", data,
+            lambda operation: _archive_task_import(operation, data.get("acknowledge")), original_id=request_id)
     choice = data.get("acknowledge") if hasattr(data, "get") else None
     payload, status_code = _archive_task_import(request_id, choice)
     return jsonify(payload), status_code

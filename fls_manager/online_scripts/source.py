@@ -408,6 +408,11 @@ def claim_task_link_request(info):
         def update(data):
             records = _validate_task_link_requests(data)
             current = records.get(request_id)
+            from ..online_task_actions import guard_legacy_submission, recorded_submission
+            guard_legacy_submission(request_id)
+            if current and recorded_submission(request_id) and not snapshot.get("origin_refresh_request_id"):
+                observed["value"] = dict(current)
+                return None
             if not current and request_id in active_ids:
                 raise TaskLinkReceiptMissing("原同步请求仍在处理中，但回执暂时缺失；请重新查询，不能重新提交。")
             if current and (current.get("state") != "failed" or current.get("archived")

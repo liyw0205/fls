@@ -311,6 +311,11 @@ def claim_online_task_import_request(info):
                     raise RuntimeError("在线任务导入回执标识损坏，未覆盖原文件")
                 _task_import_snapshot(value)
             current = data.get(snapshot["request_id"])
+            from ..online_task_actions import guard_legacy_submission, recorded_submission
+            guard_legacy_submission(snapshot["request_id"])
+            if current and recorded_submission(snapshot["request_id"]):
+                observed["value"] = dict(current)
+                return None
             if not current and snapshot["request_id"] in active_ids:
                 raise TaskImportReceiptMissing("原导入仍在处理中，但回执暂时缺失；请查询原请求，不能重新提交。")
             if current and (current.get("state") != "failed" or current.get("archived")

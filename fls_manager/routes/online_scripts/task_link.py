@@ -32,6 +32,8 @@ from ...online_scripts.source_coordination import (
     TASK_LINK_ADMISSION, TASK_LINK_IDENTITIES, finish_task_link_request,
     source_cache_transaction, task_link_receipt_transaction,
 )
+from ...online_task_actions import TaskActionError, guard_legacy_submission, mark_attempted, observe, recorded_submission
+from .native_task_actions import read_action_body, recorded_action
 
 
 _STALE_TASK_LINK_CONFIRMATION = (
@@ -197,6 +199,9 @@ def _refresh_task_link_recovery_result(request_id, script_id, origin_refresh_req
 def _existing_task_link_result(record, script_id, proxy_id, expected_version="", origin_refresh_request_id=""):
     if not record:
         return None
+    if recorded_submission(record["request_id"]) and not origin_refresh_request_id:
+        return {"ok": False, "request_id": record["request_id"], "replayed": True,
+                "retry_allowed": False, "code": "legacy_request_exists"}, 409
     if (record.get("script_id") != script_id or record.get("proxy_id") != proxy_id
             or str(record.get("origin_refresh_request_id") or "") != origin_refresh_request_id
             or (record.get("state") == "failed" and expected_version
@@ -289,6 +294,11 @@ def _missing_task_link_receipt(request_id, exc):
 def _submit_task_link(script_id, proxy_id, raw_request_id, origin_refresh_request_id=""):
     try:
         request_id = _request_id(raw_request_id)
+        guard_legacy_submission(request_id)
+    except TaskActionError as exc:
+        return {"ok": False, "request_id": request_id, "code": exc.code,
+                "original_result_required": True, "retry_allowed": False,
+                "msg": "原操作已登记或结果不可读，请保留原请求 ID；不会重新请求外部任务源。"}, exc.status
     except ValueError as exc:
         return {"ok": False, "msg": str(exc), "request_id": "", "retry_allowed": False}, 400
     if origin_refresh_request_id and not re.fullmatch(r"[a-f0-9]{32}", origin_refresh_request_id):
@@ -425,12 +435,15 @@ def _submit_task_link(script_id, proxy_id, raw_request_id, origin_refresh_reques
         except Exception as exc:
             return _persist_failure(record, f"同步请求无法保存，未发起外部请求：{exc}", 500)
         try:
+            mark_attempted()
             linked_tasks = fetch_task_link_tasks(item, proxy_id=proxy_id, timeout=20)
         except Exception as exc:
+            observe("failed", "not_merged", "not_applicable", "task_source_unavailable")
             message = f"外部任务源请求失败：{exc}。请检查任务源地址、代理和网络后重试。"
             return _persist_failure(record, message, 502)
 
         if not linked_tasks:
+            observe("failed", "not_merged", "not_applicable", "task_source_unavailable")
             return _persist_failure(
                 record,
                 "外部任务源没有可用任务，请检查任务字段后重新同步。",
@@ -464,6 +477,11 @@ def _submit_task_link(script_id, proxy_id, raw_request_id, origin_refresh_reques
             except Exception as exc:
                 message = f"外部任务源发布结果无法确认：{exc}。请查询同步回执和当前缓存后再重试。"
                 return _persist_failure(record, message, 503, retry=False, state="unknown")
+
+            if added:
+                observe("synchronized", "merged", "not_applicable", "tasks_synchronized")
+            else:
+                observe("unchanged", "unchanged", "not_applicable", "task_source_already_present")
 
             try:
                 merged_item = next(
@@ -629,6 +647,7 @@ def _confirm_task_link_locked(request_id):
                         "msg": f"任务缓存无法复核原确认：{exc}；未修改回执。"}, 503
             if not current_matches:
                 return _stale_task_link_confirmation(record)
+            observe("confirmed", "not_merged", "not_applicable", "not_merged")
         return {
             "ok": True,
             "request_id": request_id,
@@ -683,7 +702,9 @@ def _confirm_task_link_locked(request_id):
         record["confirmation"] = "merged"
         record["confirmation_fingerprint"] = current_fingerprint
         record["error"] = ""
+        observe("confirmed", "merged", "not_applicable", "merged")
         if record.get("origin_refresh_request_id"):
+            mark_attempted()
             recovery_confirmed, recovery_error = _persist_refresh_task_link_recovery(
                 record["origin_refresh_request_id"], record["script_id"],
                 record.get("proxy_id", ""), record.get("added", 0), record.get("total", 0),
@@ -705,6 +726,7 @@ def _confirm_task_link_locked(request_id):
         record["confirmation"] = "not_merged"
         record["confirmation_fingerprint"] = current_fingerprint
         record["error"] = "已确认外部任务源尚未合并，可继续原同步请求"
+        observe("confirmed", "not_merged", "not_applicable", "not_merged")
         msg = "已确认任务尚未合并，可继续原同步请求"
         retry_allowed = True
     else:
@@ -716,6 +738,7 @@ def _confirm_task_link_locked(request_id):
     expected_receipt = _task_link_request_snapshot(record)
     receipt_recovered = False
     try:
+        mark_attempted()
         persist_task_link_request(record)
     except Exception as exc:
         try:
@@ -770,10 +793,12 @@ def _archive_task_link(request_id, choice):
         if not replayed:
             record.update(archived=True, archived_at=now_str())
             try:
+                mark_attempted()
                 persist_task_link_request(record)
             except Exception as exc:
                 return {"ok": False, "request_id": request_id, "retry_allowed": False,
                         "msg": f"归档结果无法确认，请查询原同步请求后重试：{exc}"}, 503
+            observe("archived", "unknown", "not_applicable", "request_archived")
         return {"ok": True, "request_id": request_id, "state": record["state"],
                 "archived": True, "replayed": replayed, "retry_allowed": False,
                 "msg": "原同步请求已归档，当前任务未修改。"}, 200
@@ -782,7 +807,12 @@ def _archive_task_link(request_id, choice):
 @bp.route("/api/online-scripts/task-link-archive/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_task_link_archive(request_id):
-    data = (request.get_json(silent=True) if request.is_json else request.form) or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("task_link_archive", data,
+            lambda operation: _archive_task_link(operation, data.get("acknowledge")), original_id=request_id)
     choice = data.get("acknowledge") if hasattr(data, "get") else None
     payload, status_code = _archive_task_link(request_id, choice)
     return jsonify(payload), status_code
@@ -823,8 +853,12 @@ def online_scripts_pull_refresh_task_link(refresh_request_id, script_id):
 @bp.route("/api/online-scripts/task-link/<script_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_pull_task_link(script_id):
-    data = request.get_json(silent=True) if request.is_json else request.form
-    data = data or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("task_link", data,
+            lambda operation: _submit_task_link(script_id, data.get("proxy_id"), operation), script_id=script_id)
     payload, status_code = _submit_task_link(
         script_id,
         str(data.get("proxy_id", "") or "").strip(),
@@ -836,8 +870,13 @@ def api_online_scripts_pull_task_link(script_id):
 @bp.route("/api/online-scripts/refresh-task-link/<refresh_request_id>/task-link/<script_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_pull_refresh_task_link(refresh_request_id, script_id):
-    data = request.get_json(silent=True) if request.is_json else request.form
-    data = data or {}
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("refresh_task_link", data,
+            lambda operation: _submit_task_link(script_id, data.get("proxy_id"), operation, refresh_request_id),
+            script_id=script_id, refresh_id=refresh_request_id)
     submitted_origin = str(data.get("origin_refresh_request_id", "") or "").strip()
     if submitted_origin and submitted_origin != refresh_request_id:
         return jsonify(ok=False, msg="原刷新请求绑定不一致，未发起外部请求", retry_allowed=False), 409
@@ -891,6 +930,11 @@ def _task_link_history_page():
 @bp.route("/api/online-scripts/task-link-confirm/<request_id>", methods=["POST"])
 @directory_job_operation
 def api_online_scripts_task_link_confirm(request_id):
+    data, error = read_action_body()
+    if error is not None:
+        return error
+    if data.get("record_result") is not None:
+        return recorded_action("task_link_confirm", data, _confirm_task_link, original_id=request_id)
     payload, status_code = _confirm_task_link(request_id)
     return jsonify(payload), status_code
 
