@@ -5,6 +5,7 @@ import re
 import threading
 from contextlib import ExitStack
 from functools import wraps
+from flask import g
 
 from ...utils import now_str
 from ...models import TASKS_MUTATION_LOCK, TaskSchedulerReloadError
@@ -28,6 +29,10 @@ from ...online_scripts.constants import (
 )
 from ...online_scripts.install import capture_install_outputs, _persist_install_state
 from ...online_scripts.tasks import task_import_file_signature, task_import_publication_state
+from ...online_install_actions import (
+    InstallActionError, guard_legacy_submission, mark_attempted, observe, recorded_initial_submission,
+)
+from .native_install_actions import recorded_install_action
 
 
 def _install_request_id(raw):
@@ -107,6 +112,9 @@ def _start_install_job_inner(
             )
 
     install_id = request_id if request_id and not retry_of else uuid.uuid4().hex
+    action_context = getattr(g, "online_install_action", None)
+    if retry_of and (install_id == retry_of or action_context is not None and install_id == action_context.row["request_id"]):
+        return _install_retry_error(retry_of, "无法重试在线安装", "重试安装标识与原安装或动作标识冲突。", 409)
     log_file = online_install_log_file(
         install_id,
         item.get("name") or item.get("id"),
@@ -126,6 +134,10 @@ def _start_install_job_inner(
     with ONLINE_INSTALL_LOCK:
         if not retry_of and request_id:
             try:
+                guard_legacy_submission(request_id)
+            except InstallActionError as exc:
+                return _install_retry_error(request_id, "无法启动在线安装", exc.code, exc.status)
+            try:
                 previous = get_online_install_job(request_id)
             except Exception as exc:
                 return _install_retry_error(
@@ -138,7 +150,7 @@ def _start_install_job_inner(
                     return _install_retry_error(
                         request_id, "在线安装请求冲突", "该请求标识已绑定其他安装选项，请重新打开任务选择页。", 409,
                     )
-                if not _install_start_receipt_retryable(previous):
+                if not _install_start_receipt_retryable(previous) or recorded_initial_submission(request_id):
                     if request.path.startswith("/api/"):
                         return _api_install_replay_response(request_id, previous)
                     return redirect(url_for("online_scripts.online_install_log", install_id=request_id, back="/online-scripts"))
@@ -225,6 +237,7 @@ def _start_install_job_inner(
         resources.callback(owner.close)
         ONLINE_INSTALL_RUNNING[install_id] = info
         try:
+            mark_attempted()
             persist_online_install(info)
         except InstallHistoryLimitError as e:
             ONLINE_INSTALL_RUNNING.pop(install_id, None)
@@ -362,6 +375,12 @@ def _start_install_job_inner(
                 )
         return _install_start_error(install_id, info["error"])
 
+    if retry_of:
+        observe("accepted", "not_applicable", "unknown", "unknown", "retry_accepted", child_install_id=install_id)
+    elif "/install-start-retry/" in request.path:
+        observe("accepted", "not_applicable", "unknown", "unknown", "start_retry_accepted")
+    else:
+        observe("accepted", "not_applicable", "unknown", "unknown", "install_accepted")
     return redirect(
         url_for(
             "online_scripts.online_install_log",
@@ -381,6 +400,10 @@ def online_scripts_install(script_id):
         return _install_retry_error(script_id, "在线脚本安装请求无效", str(exc), 400)
 
     if request_id:
+        try:
+            guard_legacy_submission(request_id)
+        except InstallActionError as exc:
+            return _install_retry_error(request_id, "无法启动在线安装", exc.code, exc.status)
         try:
             with ONLINE_INSTALL_LOCK:
                 live = ONLINE_INSTALL_RUNNING.get(request_id)
@@ -707,6 +730,7 @@ def _api_install_rejected(request_id, message, status_code, *, retry_allowed=Fal
 
 @bp.route("/api/online-scripts/install/<script_id>", methods=["POST"])
 @directory_job_operation(scripts=True)
+@recorded_install_action("install")
 def api_online_scripts_install(script_id):
     if request.is_json:
         data = request.get_json(silent=True)
@@ -721,12 +745,16 @@ def api_online_scripts_install(script_id):
     except ValueError as exc:
         return jsonify(ok=False, msg=str(exc), retry_allowed=False), 400
     try:
+        guard_legacy_submission(request_id)
+    except InstallActionError as exc:
+        return jsonify(ok=False, code=exc.code), exc.status
+    try:
         with ONLINE_INSTALL_LOCK:
             live = ONLINE_INSTALL_RUNNING.get(request_id)
             previous = dict(live) if isinstance(live, dict) else _load_persisted_online_install(request_id)
     except Exception as exc:
         return jsonify(ok=False, request_id=request_id, msg=f"安装记录无法读取：{exc}"), 500
-    if previous and not _install_start_receipt_retryable(previous):
+    if previous and (not _install_start_receipt_retryable(previous) or data.get("record_result") is True):
         if _api_existing_install_request_matches(previous, script_id, data):
             try:
                 current = get_online_install_job(request_id)
@@ -818,7 +846,7 @@ def api_online_scripts_install(script_id):
             ):
                 return jsonify(ok=False, request_id=request_id,
                                msg="安装请求已绑定其他选项，请重新打开安装页面"), 409
-            if not _install_start_receipt_retryable(previous):
+            if not _install_start_receipt_retryable(previous) or data.get("record_result") is True:
                 return _api_install_replay_response(request_id, previous)
 
         try:
@@ -889,6 +917,10 @@ def api_online_scripts_install(script_id):
 
 def _retry_unstarted_install_receipt(install_id):
     try:
+        guard_legacy_submission(install_id)
+    except InstallActionError as exc:
+        return _install_retry_error(install_id, "无法恢复在线安装", exc.code, exc.status)
+    try:
         info = get_online_install_job(install_id)
     except Exception as exc:
         return _install_retry_error(
@@ -954,6 +986,7 @@ def online_scripts_install_start_retry(install_id):
 
 @bp.route("/api/online-scripts/install-start-retry/<install_id>", methods=["POST"])
 @directory_job_operation(scripts=True)
+@recorded_install_action("install_start_retry")
 def api_online_scripts_install_start_retry(install_id):
     if not re.fullmatch(r"[a-f0-9]{32}", install_id or ""):
         return jsonify(ok=False, request_id=install_id, msg="在线脚本安装请求标识无效"), 400
@@ -1250,6 +1283,7 @@ def _retry_install_tasks(install_id):
         updated = dict(info)
         updated.update(running=True, status="运行中", phase="importing_tasks", error="", updated_at=now_str())
         try:
+            mark_attempted()
             with storage_transaction():
                 baseline = task_import_file_signature()
             updated["task_recovery"] = {
@@ -1268,6 +1302,16 @@ def _retry_install_tasks(install_id):
             updated["task_recovery"] = recovery
             persist_online_install_task_recovery(install_id, recovery)
 
+        def after_publish():
+            observe("unknown", "not_applicable", "published", "unknown", "operation_unavailable")
+
+        def after_reload(applied):
+            observe("imported" if applied else "scheduler_pending", "not_applicable", "published",
+                    "applied" if applied else "failed", "tasks_imported" if applied else "scheduler_reload_failed")
+
+        def unchanged():
+            observe("unchanged", "not_applicable", "unchanged", "not_attempted", "tasks_already_present")
+
         try:
             import_task_if_needed(
                 item,
@@ -1276,6 +1320,9 @@ def _retry_install_tasks(install_id):
                 selected_task_indexes=selected,
                 raise_on_reload_error=True,
                 before_publish=before_publish,
+                after_publish=after_publish,
+                after_reload=after_reload,
+                unchanged=unchanged,
             )
         except TaskSchedulerReloadError as exc:
             snapshot_error = ""
@@ -1354,6 +1401,7 @@ def online_scripts_install_task_retry(install_id):
 
 @bp.route("/api/online-scripts/install-task-retry/<install_id>", methods=["POST"])
 @directory_job_operation
+@recorded_install_action("install_task_retry")
 def api_online_scripts_install_task_retry(install_id):
     if not re.fullmatch(r"[a-f0-9]{32}", install_id or ""):
         return jsonify(ok=False, request_id=install_id, msg="在线脚本安装请求标识无效"), 400
@@ -1388,7 +1436,9 @@ def _confirm_install_tasks(install_id):
             actual = _load_persisted_online_install(install_id)
             if not actual or (actual.get("task_recovery") or {}).get("id") != recovery["id"]:
                 raise RuntimeError("原任务恢复回执已变化，请重新查询原安装结果")
+            mark_attempted()
             confirmation, signature = task_import_publication_state({"script_id": actual["script_id"], **actual["task_recovery"]})
+            observe("confirmed", "not_applicable", confirmation, "not_attempted", confirmation)
             published = confirmation == "published"
             recovery = dict(actual["task_recovery"], pending=False, confirmation=confirmation, confirmation_source=signature)
             message = ("已核实任务已写入，仅需重新加载调度器，无需重复导入。" if published
@@ -1420,6 +1470,7 @@ def _confirm_install_tasks(install_id):
 
 @bp.route("/api/online-scripts/install-task-confirm/<install_id>", methods=["POST"])
 @directory_job_operation
+@recorded_install_action("install_task_confirm")
 def api_online_scripts_install_task_confirm(install_id):
     payload, status = _confirm_install_tasks(install_id)
     return jsonify(payload), status
@@ -1499,13 +1550,21 @@ def _reload_install_scheduler(install_id):
                     receipt_conflict_actual = actual
                 else:
                     recovery = actual.get("task_recovery") or {}
+                    publication = "unknown"
                     if recovery.get("publication"):
                         confirmation, _signature = task_import_publication_state(
                             {"script_id": actual["script_id"], **recovery}
                         )
                         if confirmation != "published":
                             raise RuntimeError("原任务导入尚未写入，请先核实原结果")
-                    reload_scheduler()
+                        publication = "published"
+                    mark_attempted()
+                    try:
+                        reload_scheduler()
+                    except Exception:
+                        observe("scheduler_pending", "not_applicable", publication, "failed", "scheduler_reload_failed")
+                        raise
+                    observe("applied", "not_applicable", publication, "applied", "scheduler_applied")
 
                     updated = dict(actual)
                     updated.update(
@@ -1615,6 +1674,7 @@ def online_scripts_install_reload(install_id):
 
 @bp.route("/api/online-scripts/install-reload/<install_id>", methods=["POST"])
 @directory_job_operation
+@recorded_install_action("install_reload")
 def api_online_scripts_install_reload(install_id):
     if not re.fullmatch(r"[a-f0-9]{32}", install_id or ""):
         return jsonify(ok=False, request_id=install_id, msg="在线脚本安装请求标识无效"), 400
@@ -1767,6 +1827,7 @@ def online_scripts_install_retry(install_id):
 
 @bp.route("/api/online-scripts/install-retry/<install_id>", methods=["POST"])
 @directory_job_operation(scripts=True)
+@recorded_install_action("install_retry")
 @_claim_install_operation
 def api_online_scripts_install_retry(install_id):
     if not re.fullmatch(r"[a-f0-9]{32}", install_id or ""):
@@ -1808,6 +1869,7 @@ def api_online_scripts_install_retry(install_id):
         if existing_child:
             child = get_online_install_job(existing_child)
             if child and child.get("retry_of") == install_id:
+                observe("unchanged", "not_applicable", "unknown", "unknown", "retry_already_exists", child_install_id=existing_child)
                 return jsonify(
                     ok=True, replayed=True, request_id=existing_child, install_id=existing_child,
                     retry_of=install_id, status=child.get("status"), running=bool(child.get("running")),
@@ -1928,6 +1990,7 @@ def online_scripts_install_stop(install_id):
 
 @bp.route("/api/online-scripts/install-stop/<install_id>", methods=["POST"])
 @directory_job_operation
+@recorded_install_action("install_stop")
 def api_online_scripts_install_stop(install_id):
     ok, msg, code = _stop_install_result(install_id)
     try:

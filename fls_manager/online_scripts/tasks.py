@@ -298,6 +298,7 @@ def validate_online_task_import(item, selected_task_indexes=None):
 def import_task_if_needed(
     item, log_file=None, enable_task=False, selected_task_indexes=None, raise_on_reload_error=False,
     before_publish=None,
+    after_publish=None, after_reload=None, unchanged=None,
 ):
     """
     导入在线脚本任务。
@@ -391,9 +392,21 @@ def import_task_if_needed(
                 raise OnlineTaskPreparationError(f"导入写入前证据无法保存，未写入任务：{exc}") from exc
         return imported > 0
 
+    def apply_scheduler():
+        try:
+            reload_scheduler()
+        except Exception:
+            if after_reload:
+                after_reload(False)
+            raise
+        if after_reload:
+            after_reload(True)
+
     try:
         with TASK_IMPORT_PUBLICATION_LOCK:
-            mutate_tasks(add_selected_tasks, reload_scheduler)
+            _, changed = mutate_tasks(add_selected_tasks, apply_scheduler, after_write=after_publish)
+            if not changed and unchanged:
+                unchanged()
     except TaskSchedulerReloadError as e:
         summary = f"任务已持久化，但调度器重载失败：{e}"
         if log_file:

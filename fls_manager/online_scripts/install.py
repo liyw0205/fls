@@ -18,6 +18,7 @@ from ..script_workspace import script_workspace_lease_path
 from ..directory_process import DirectoryProcess
 from ..log_access import open_log_file
 from ..models import TaskSchedulerReloadError, load_tasks
+from ..online_install_actions import mark_attempted, observe
 from ..utils import now_str, LazyModule, prune_completed_records
 from ..proxy import (
     requests_proxy_dict,
@@ -335,6 +336,7 @@ def request_stop_online_install(install_id):
             return False, "安装任务已结束"
 
         if local and info.get("stop_requested") and info.get("status") == "停止中":
+            observe("unchanged", "already_requested", "not_applicable", "not_applicable", "stop_already_requested")
             return True, "已请求停止安装"
 
         previous_status = info.get("status")
@@ -349,6 +351,7 @@ def request_stop_online_install(install_id):
         info["updated_at"] = now_str()
         info["_stop_submission"] = True
         try:
+            mark_attempted()
             saved = _persist_install_state(info)
         finally:
             info.pop("_stop_submission", None)
@@ -362,6 +365,7 @@ def request_stop_online_install(install_id):
             else:
                 info.pop("persistence_error", None)
             raise RuntimeError(detail)
+        observe("requested", "persisted", "not_applicable", "not_applicable", "stop_requested")
         info.pop("stop_receipt_confirmation_required", None)
         if local:
             ONLINE_INSTALL_STOPPING.add(install_id)

@@ -97,6 +97,7 @@ jobs:
           tests/test_script_debug_action_receipts.py tests/test_native_script_debug_receipts.py
           tests/test_online_source_action_receipts.py tests/test_native_online_source_receipts.py
           tests/test_online_task_action_receipts.py tests/test_native_online_task_receipts.py
+          tests/test_online_install_action_receipts.py tests/test_native_online_install_receipts.py
           tests/test_native_script_directory_delete.py
           tests/test_script_directory_delete_records.py
           tests/test_script_directory_delete_transaction.py
