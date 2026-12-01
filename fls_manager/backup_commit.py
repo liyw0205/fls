@@ -255,6 +255,27 @@ def recover(base, request_id):
         return _recover(base, request_id)
 
 
+def _recovery_locations(base, entry):
+    target, previous, replacement = _locations(base, entry)
+    original_id, replacement_id = entry["original"], entry["replacement"]
+    target_id, previous_id, staged_id = _identity(target), _identity(previous), _identity(replacement)
+    if target_id not in (None, original_id, replacement_id) or previous_id not in (None, original_id):
+        raise RuntimeError("restore rollback found a replaced directory")
+    if staged_id not in (None, replacement_id) or (target_id == replacement_id) == (staged_id == replacement_id):
+        raise RuntimeError("restore replacement cannot be uniquely located")
+    if original_id is not None and (target_id == original_id) == (previous_id == original_id):
+        raise RuntimeError("restore original cannot be uniquely located")
+    if original_id is None and previous_id is not None:
+        raise RuntimeError("unexpected restore original")
+    original = target if original_id is not None and target_id == original_id else previous
+    new = target if target_id == replacement_id else replacement
+    for name, identity in entry["identities"].items():
+        old_id, new_id = _identity(original / name), _identity(new / name)
+        if (old_id, new_id) not in ((identity, None), (None, identity)):
+            raise RuntimeError("restore runtime identity cannot be uniquely located")
+    return target, previous, replacement, original, new, target_id, previous_id
+
+
 def _recover(base, request_id):
     base = Path(base)
     row = read(base, request_id)
@@ -264,24 +285,8 @@ def _recover(base, request_id):
         _verify_terminal(base, row)
         return row["outcome"]
     for entry in reversed(row["entries"]):
-        target, previous, replacement = _locations(base, entry)
+        target, previous, replacement, original, new, target_id, previous_id = _recovery_locations(base, entry)
         original_id, replacement_id = entry["original"], entry["replacement"]
-        target_id, previous_id, staged_id = _identity(target), _identity(previous), _identity(replacement)
-        if target_id not in (None, original_id, replacement_id) or previous_id not in (None, original_id):
-            raise RuntimeError("restore rollback found a replaced directory")
-        if staged_id not in (None, replacement_id) or (target_id == replacement_id) == (staged_id == replacement_id):
-            raise RuntimeError("restore replacement cannot be uniquely located")
-        if original_id is not None and (target_id == original_id) == (previous_id == original_id):
-            raise RuntimeError("restore original cannot be uniquely located")
-        if original_id is None and previous_id is not None:
-            raise RuntimeError("unexpected restore original")
-        original = target if original_id is not None and target_id == original_id else previous
-        new = target if target_id == replacement_id else replacement
-        # Validate every identity before moving any file in this entry.
-        for name, identity in entry["identities"].items():
-            old_id, new_id = _identity(original / name), _identity(new / name)
-            if (old_id, new_id) not in ((identity, None), (None, identity)):
-                raise RuntimeError("restore runtime identity cannot be uniquely located")
         for name, identity in entry["identities"].items():
             if _identity(original / name) is None:
                 _rename(new / name, original / name, identity)

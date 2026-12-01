@@ -7,6 +7,7 @@ from flask import request, redirect, url_for, session, jsonify, current_app
 from .config import fls_get_admin_token
 from .native_sessions import native_session_from_request
 from .security import security_enabled
+from .backup_recovery_requests import allow_pending_recovery
 
 FLS_AUTH_SHORT_SECONDS = 3600
 FLS_AUTH_REMEMBER_SECONDS = 14 * 24 * 3600
@@ -110,6 +111,7 @@ def auth_security_verified():
     return bool(session.get("security_verified"))
 
 
+@allow_pending_recovery
 def auth_before_request():
     endpoint = request.endpoint or ""
 

@@ -15,6 +15,31 @@ class PanelStorageBusy(RuntimeError):
 _ACCESS = threading.local()
 
 
+@contextmanager
+def recovery_only_access():
+    previous = getattr(_ACCESS, "recovery_only", False)
+    _ACCESS.recovery_only = True
+    try:
+        yield
+    finally:
+        _ACCESS.recovery_only = previous
+
+
+def check_recovery_lease(base):
+    import os
+    from .backup_commit import _expect
+
+    base = Path(base).resolve()
+    owner = getattr(_ACCESS, "held", {}).get(base)
+    if owner is None or not owner["exclusive"]:
+        raise PanelStorageBusy()
+    identity = owner["identity"]
+    info = os.fstat(owner["fd"])
+    if info.st_nlink != 1 or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"]):
+        raise PanelStorageBusy()
+    _expect(base / ".backup_data_io.lock", identity)
+
+
 def _check_pending(base, write, allow_pending_scripts=False):
     from .backup_commit import assert_data_accessible
 
@@ -26,6 +51,8 @@ def _check_pending(base, write, allow_pending_scripts=False):
 
 @contextmanager
 def directory_access(base=None, *, exclusive=False, write=False, recovery=False, allow_pending_scripts=False):
+    if getattr(_ACCESS, "recovery_only", False) and not recovery:
+        raise PanelStorageBusy()
     if allow_pending_scripts and (write or exclusive):
         raise ValueError('pending script access must be read-only')
     if base is None:
@@ -51,7 +78,8 @@ def directory_access(base=None, *, exclusive=False, write=False, recovery=False,
     try:
         if not (exclusive and recovery):
             _check_pending(base, write or exclusive, allow_pending_scripts)
-        held[base] = {"exclusive": exclusive}
+        from .backup_commit import _identity
+        held[base] = {"exclusive": exclusive, "fd": fd, "identity": _identity(base / ".backup_data_io.lock")}
         try:
             yield
         finally:

@@ -24,7 +24,7 @@ from .dependency_process import DependencyProcess, cleanup_previous_process
 from . import dependency_evidence, dependency_maintenance, directory_evidence
 from ...storage import storage_transaction, write_json
 from ...sensitive import mask_sensitive_text
-from ... import backup_actions, backup_commit, backup_recovery_auth
+from ... import backup_actions, backup_commit, backup_recovery_auth, backup_recovery_requests
 from ...directory_jobs import directory_job_operation, start_directory_job
 from ...data_access import directory_access, PanelStorageBusy
 from ...backup_lease import try_process_lease as _try_process_lease, release_process_lease as _release_process_lease
@@ -849,6 +849,7 @@ def api_backup_native_capabilities():
         "directory_maintenance_enabled": True,
         "directory_finalization_enabled": True,
         "dependency_maintenance_enabled": True,
+        "data_recovery_auth_enabled": True,
     })
 
 
@@ -1744,7 +1745,8 @@ def _restore_record_update(request_id, **changes):
 
 def _native_restore_payload(record):
     active_states = {"accepted", "extracting", "staging", "committing"}
-    active = record["request_id"] in RESTORE_ACTIVE or _restore_lease_matches(record, "restore")
+    active = False if backup_recovery_requests.current() else (
+        record["request_id"] in RESTORE_ACTIVE or _restore_lease_matches(record, "restore"))
     phase = record["state"]
     # Durable directory outcomes precede cleanup; keep the wire state busy until its owner exits.
     if active and phase not in active_states:
@@ -1936,8 +1938,13 @@ def _recorded_restore_action(action, restore_id, body):
                 or not backup_actions.valid_id(body["request_id"])):
             raise backup_actions.BackupActionError("invalid_restore_body", 400)
         data = {key: value for key, value in body.items() if key != "record_result"}
+        rejected = _check_restricted_recovery(action, restore_id, data)
+        if rejected is not None:
+            return rejected
         context, created = backup_actions.prepare_restore(
             body["request_id"], action, data, current_app.secret_key, restore_id=restore_id,
+            **({"authorize": lambda: _authorize_recorded_recovery(action, restore_id, data)}
+               if backup_recovery_requests.current() else {}),
         )
         if not created:
             return _preflight_action_response(context)
@@ -2318,7 +2325,13 @@ def api_backup_native_restore_history():
         return _error("invalid_page", "恢复历史分页参数超出范围", 400)
     try:
         with RESTORE_LOCK:
-            records = [_native_restore_payload(record) for record in _native_restore_records()]
+            limited = backup_recovery_requests.current()
+            if limited:
+                record = _read_native_restore(limited["restore_id"])
+                source = [] if record is None else [record]
+            else:
+                source = _native_restore_records()
+            records = [_native_restore_payload(record) for record in source]
             records.sort(key=lambda item: (item["updated_at"], item["request_id"]), reverse=True)
             return _response({
                 "ok": True,
@@ -2353,7 +2366,7 @@ def _orphan_dependency_evidence(request_id):
 
 def _directory_maintenance_payload(request_id, *, active=None):
     if active is None:
-        active = _process_lease_held(RESTORE_PROCESS_LOCK_PATH, shared=True)
+        active = False if backup_recovery_requests.current() else _process_lease_held(RESTORE_PROCESS_LOCK_PATH, shared=True)
     try:
         receipt_state = "available" if _read_native_restore(request_id) is not None else "missing"
     except (OSError, RuntimeError, ValueError):
@@ -2383,7 +2396,7 @@ def _directory_maintenance_payload(request_id, *, active=None):
         return None
     try:
         receipt_snapshot = directory_evidence.snapshot(_native_restore_path(request_id))
-        finalize_allowed = not _orphan_dependency_evidence(request_id)
+        finalize_allowed = transaction["state"] in ("committed", "rolled_back") and not _orphan_dependency_evidence(request_id)
     except (OSError, RuntimeError, ValueError):
         receipt_snapshot = "unavailable"
         finalize_allowed = False
@@ -2415,13 +2428,14 @@ def api_backup_native_directory_maintenance():
     if args.get("include_finalized", "0") not in ("0", "1"):
         return _error("invalid_query", "归档现场查询选项无效", 400)
     try:
-        request_ids = set(backup_commit.pending(backup.BASE_DIR))
-        if args.get("include_finalized") == "1":
+        limited = backup_recovery_requests.current()
+        request_ids = {limited["restore_id"]} if limited else set(backup_commit.pending(backup.BASE_DIR))
+        if not limited and args.get("include_finalized") == "1":
             request_ids.update(directory_evidence.ids(backup.BASE_DIR))
         request_ids = sorted(request_ids)
         if len(request_ids) > 1000:
             raise RuntimeError("too many directory maintenance records")
-        active = _process_lease_held(RESTORE_PROCESS_LOCK_PATH, shared=True)
+        active = False if limited else _process_lease_held(RESTORE_PROCESS_LOCK_PATH, shared=True)
         rows = [_directory_maintenance_payload(request_id, active=active) for request_id in request_ids[offset:offset + limit]]
         if any(row is None for row in rows):
             raise RuntimeError("directory evidence changed during read")
@@ -2476,10 +2490,15 @@ def _recorded_maintenance_action(action, target_id, body, *, operation_id=None):
                 or not backup_actions.valid_id(request.headers.get("X-FLS-Installation"))):
             raise backup_actions.BackupActionError("invalid_maintenance_body", 400)
         data = {key: value for key, value in body.items() if key != "record_result"}
+        rejected = _check_restricted_recovery(action, target_id, data, maintenance=True)
+        if rejected is not None:
+            return rejected
         context, created = backup_actions.prepare_maintenance(
             body["request_id"], action, data, current_app.secret_key,
             restore_id=None if action == "acknowledge_archive" else target_id,
             operation_id=operation_id, event_id=target_id if action == "acknowledge_archive" else None,
+            **({"authorize": lambda: _authorize_recorded_recovery(action, target_id, data, maintenance=True)}
+               if backup_recovery_requests.current() else {}),
         )
         if not created:
             return _preflight_action_response(context)
@@ -2510,6 +2529,55 @@ def _recorded_maintenance_action(action, target_id, body, *, operation_id=None):
         return _preflight_action_response(context, 503, code="maintenance_action_unknown")
 
 
+def _check_restricted_recovery(action, restore_id, body, *, maintenance=False):
+    limited = backup_recovery_requests.current()
+    if limited is None:
+        return None
+    backup_recovery_requests.revalidate()
+    if restore_id != limited["restore_id"] or action not in (
+            ("recover_directories", "finalize_directories") if maintenance else ("recover_directories",)):
+        raise PanelStorageBusy()
+    if maintenance:
+        payload = _directory_maintenance_payload(restore_id, active=False)
+        if payload is None or payload["state"] == "unavailable":
+            raise PanelStorageBusy()
+        if payload["version"] != body["version"]:
+            return _error("directory_evidence_changed", "目录现场或原回执已变化，请重新查询并确认", 409)
+        if action == "recover_directories" and payload["receipt_state"] == "available":
+            return _error("restore_receipt_available", "原恢复回执可读，请在原恢复请求中处理目录现场", 409)
+        if not payload["recover_allowed" if action == "recover_directories" else "finalize_allowed"]:
+            return _error("directory_finalization_blocked", "当前目录现场不允许该操作；原证据保留", 409)
+    else:
+        record = _read_native_restore(restore_id)
+        if record is None:
+            return _error("restore_not_found", "恢复请求不存在", 404)
+        transaction = backup_commit.read(backup.BASE_DIR, restore_id)
+        if sorted(entry["target"] for entry in transaction["entries"]) != sorted(record["restore_items"]):
+            return _error("restore_identity_conflict", "目录现场与原恢复范围不一致", 409)
+    return None
+
+
+def _authorize_recorded_recovery(action, restore_id, body, *, maintenance=False):
+    rejected = _check_restricted_recovery(action, restore_id, body, maintenance=maintenance)
+    if rejected is not None:
+        raise backup_actions.BackupActionError(rejected.get_json()["code"], rejected.status_code)
+
+
+def _directory_recovery_lease(request_id):
+    limited = backup_recovery_requests.current()
+    if limited is not None:
+        if limited["restore_id"] != request_id:
+            raise PanelStorageBusy()
+        return limited["lease"]
+    return _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
+
+
+def _release_directory_recovery_lease(fd):
+    limited = backup_recovery_requests.current()
+    if limited is None or fd != limited["lease"]:
+        _release_process_lease(fd)
+
+
 @bp.route(NATIVE_PREFIX + "/directory-maintenance/<request_id>/recover", methods=["POST"])
 def api_backup_native_recover_orphan_directory(request_id):
     if not REQUEST_ID_RE.fullmatch(request_id):
@@ -2523,6 +2591,8 @@ def api_backup_native_recover_orphan_directory(request_id):
         return _recorded_maintenance_action("recover_directories", request_id, body)
     if "request_id" in body:
         return _error("invalid_maintenance_body", "现场维护字段无效", 400)
+    if backup_recovery_requests.current():
+        return _error("recorded_recovery_required", "当前恢复须保存独立原结果", 403)
     return _recover_orphan_directory(request_id, body)
 
 
@@ -2530,7 +2600,7 @@ def _recover_orphan_directory(request_id, body, *, action_context=None):
     fd = None
     with RESTORE_LOCK:
         try:
-            fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
+            fd = _directory_recovery_lease(request_id)
             if fd is None or request_id in RESTORE_ACTIVE:
                 return _error("restore_still_active", "恢复或后续处理仍在执行，请等待后查询", 409)
             _mark_restore_lease(fd, request_id, "directory-maintenance-recovery")
@@ -2556,7 +2626,7 @@ def _recover_orphan_directory(request_id, body, *, action_context=None):
         except (OSError, RuntimeError, ValueError):
             return _error("directory_recovery_unavailable", "目录现场尚未核对完成；记录和副本保留，请查询原现场", 503)
         finally:
-            _release_process_lease(fd)
+            _release_directory_recovery_lease(fd)
 
 
 @bp.route(NATIVE_PREFIX + "/directory-maintenance/<request_id>/finalize", methods=["POST"])
@@ -2572,6 +2642,8 @@ def api_backup_native_finalize_orphan_directory(request_id):
         return _recorded_maintenance_action("finalize_directories", request_id, body)
     if "request_id" in body:
         return _error("invalid_maintenance_body", "现场维护字段无效", 400)
+    if backup_recovery_requests.current():
+        return _error("recorded_recovery_required", "当前恢复须保存独立原结果", 403)
     return _finalize_orphan_directory(request_id, body)
 
 
@@ -2579,7 +2651,7 @@ def _finalize_orphan_directory(request_id, body, *, action_context=None):
     fd = None
     with RESTORE_LOCK:
         try:
-            fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
+            fd = _directory_recovery_lease(request_id)
             if fd is None or request_id in RESTORE_ACTIVE:
                 return _error("restore_still_active", "恢复或后续处理仍在执行，请等待后查询", 409)
             _mark_restore_lease(fd, request_id, "directory-maintenance-finalization")
@@ -2610,7 +2682,7 @@ def _finalize_orphan_directory(request_id, body, *, action_context=None):
         except (OSError, RuntimeError, ValueError):
             return _error("directory_finalization_unavailable", "现场结束尚未确认；原证据保留，请查询原现场", 503)
         finally:
-            _release_process_lease(fd)
+            _release_directory_recovery_lease(fd)
 
 
 @bp.route(NATIVE_PREFIX + "/restore-maintenance")
@@ -2724,6 +2796,8 @@ def api_backup_native_recover_directories(request_id):
         return _recorded_restore_action("recover_directories", request_id, body)
     if "request_id" in body:
         return _error("invalid_restore_body", "目录恢复字段无效", 400)
+    if backup_recovery_requests.current():
+        return _error("recorded_recovery_required", "当前恢复须保存独立原结果", 403)
     return _recover_native_directories(request_id, body)
 
 
@@ -2733,7 +2807,7 @@ def _recover_native_directories(request_id, body, *, action_context=None):
     fd = None
     with RESTORE_LOCK:
         try:
-            fd = _try_process_lease(RESTORE_PROCESS_LOCK_PATH)
+            fd = _directory_recovery_lease(request_id)
             if fd is None or request_id in RESTORE_ACTIVE:
                 return _error("restore_still_active", "恢复仍在执行，请等待后查询原请求", 409)
             _mark_restore_lease(fd, request_id, "directory-recovery")
@@ -2750,7 +2824,7 @@ def _recover_native_directories(request_id, body, *, action_context=None):
                 return _native_restore_response(record, replayed=True)
             if sorted(entry["target"] for entry in transaction["entries"]) != sorted(record["restore_items"]):
                 return _error("restore_identity_conflict", "目录现场与原恢复范围不一致", 409)
-            with directory_access(exclusive=True, recovery=True), models.COLLECTION_MUTATION_LOCK, models.TASKS_MUTATION_LOCK, storage_transaction(), NATIVE_SESSION_LOCK:
+            with directory_access(exclusive=True, recovery=True), models.COLLECTION_MUTATION_LOCK, models.TASKS_MUTATION_LOCK, storage_transaction(live_data=backup_recovery_requests.current() is None), NATIVE_SESSION_LOCK:
                 if action_context is not None and backup_commit.read(backup.BASE_DIR, request_id) != transaction:
                     raise RuntimeError("directory transaction changed before recovery")
                 outcome = backup_commit.recover(backup.BASE_DIR, request_id)
@@ -2766,7 +2840,7 @@ def _recover_native_directories(request_id, body, *, action_context=None):
                     error="" if restored else "中断的目录恢复已回滚，原目录与实例身份已恢复；未执行后续处理",
                 )
                 backup_commit.finish(backup.BASE_DIR, request_id)
-                if current_app.config.get("RESTORE_STARTUP_RECONCILIATION_PENDING"):
+                if not backup_recovery_requests.current() and current_app.config.get("RESTORE_STARTUP_RECONCILIATION_PENDING"):
                     from ...app import reconcile_startup_state
                     reconcile_startup_state(current_app)
                 if action_context is not None:
@@ -2776,7 +2850,7 @@ def _recover_native_directories(request_id, body, *, action_context=None):
         except Exception:
             return _error("directory_recovery_unavailable", "目录现场尚未恢复完成；记录和副本保留，请查询原请求", 503)
         finally:
-            _release_process_lease(fd)
+            _release_directory_recovery_lease(fd)
 
 
 def _restore_followup_record(request_id):

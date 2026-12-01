@@ -209,12 +209,13 @@ jobs:
           PYTHONPATH: .
           PYTHONUTF8: '1'
         run: python -m pytest -q tests/test_backup_commit_durability.py
-      - name: Verify native recovery grants before authentication data moves
+      - name: Verify transaction-bound native recovery authorization
         env:
           PYTHONPATH: .
           PYTHONUTF8: '1'
         run: >-
           python -m pytest -q tests/test_backup_recovery_auth.py
+          tests/test_backup_recovery_requests.py
           -W error::pytest.PytestUnhandledThreadExceptionWarning
   instance_restore:
     name: ${{ matrix.os }} instance lock during restore

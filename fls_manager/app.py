@@ -153,6 +153,8 @@ def create_app():
     app.before_request(csrf_before_request)
     app.before_request(auth_before_request)
     app.before_request(installation_before_request)
+    from .backup_recovery_requests import release_request
+    app.teardown_request(release_request)
 
     @app.after_request
     def frontend_open_after_request(response):

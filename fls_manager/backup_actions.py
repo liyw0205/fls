@@ -358,11 +358,12 @@ def prepare_preflight(request_id, action, data, key, *, preflight_id):
     return _prepare(request_id, action, data, key, version=2, target_name="preflight_id", target=preflight_id)
 
 
-def prepare_restore(request_id, action, data, key, *, restore_id):
+def prepare_restore(request_id, action, data, key, *, restore_id, authorize=None):
     if (action not in RESTORE_ACTIONS or not valid_id(restore_id)
             or (action == "submit") != (request_id == restore_id)):
         raise BackupActionError("invalid_restore_action", 400)
-    return _prepare(request_id, action, data, key, version=3, target_name="restore_id", target=restore_id)
+    return _prepare(request_id, action, data, key, version=3, target_name="restore_id", target=restore_id,
+                    authorize=authorize)
 
 
 def prepare_followup(request_id, action, data, key, *, restore_id, operation_id):
@@ -374,17 +375,19 @@ def prepare_followup(request_id, action, data, key, *, restore_id, operation_id)
                     target=restore_id, operation_id=operation_id)
 
 
-def prepare_maintenance(request_id, action, data, key, *, restore_id=None, operation_id=None, event_id=None):
+def prepare_maintenance(request_id, action, data, key, *, restore_id=None, operation_id=None, event_id=None, authorize=None):
     if (action not in MAINTENANCE_ACTIONS
             or not _valid_maintenance_targets(request_id, action, restore_id, operation_id, event_id)):
         raise BackupActionError("invalid_maintenance_action", 400)
     return _prepare(request_id, action, data, key, version=5, target_name="restore_id",
-                    target=restore_id, operation_id=operation_id, event_id=event_id)
+                    target=restore_id, operation_id=operation_id, event_id=event_id, authorize=authorize)
 
 
-def _prepare(request_id, action, data, key, *, version, target_name, target, operation_id=None, event_id=None):
+def _prepare(request_id, action, data, key, *, version, target_name, target, operation_id=None, event_id=None, authorize=None):
     path = _path(request_id)
     with _locked():
+        if authorize is not None:
+            authorize()
         domain = _domain(version, b"intent")
         targets = {target_name: target}
         if version in (4, 5):
@@ -413,6 +416,8 @@ def _prepare(request_id, action, data, key, *, version, target_name, target, ope
             backup_commit._expect(parent, identity)
         row = {"version": version, "request_id": request_id, "action": action, "intent": intent,
                "state": "prepared", "status": "unknown", **targets, "code": "interrupted"}
+        if authorize is not None:
+            authorize()
         _write(row, key)
         return BackupContext(row, key), True
 

@@ -4,6 +4,7 @@ from flask import abort, jsonify, request, session
 
 from .config import fls_get_admin_token
 from .native_sessions import NATIVE_SESSION_COOKIE, native_session_from_request
+from .backup_recovery_requests import allow_pending_recovery
 
 
 CSRF_SESSION_KEY = "csrf_token"
@@ -38,6 +39,7 @@ def _wants_json_response():
     return False
 
 
+@allow_pending_recovery
 def csrf_before_request():
     if request.method in ("GET", "HEAD", "OPTIONS", "TRACE"):
         return None
