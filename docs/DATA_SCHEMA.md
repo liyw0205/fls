@@ -298,6 +298,14 @@
 - 启动、watcher 和停止结果在同一存储锁内原子更新；停止无法确认退出时保留 `running` 和进程
   句柄，允许再次停止，不会写入伪造终态。
 
+## .script_debug_requests/<request_id>.json
+
+develop `20261201.14` 新增可选的独立调试启动/停止原结果，位于 `BASE_DIR`，不属于
+最多 200 条的可变调试历史。最多 4096 条、每条 16 KiB，无自动淘汰；记录使用私有
+权限、HMAC 签名和原子发布。输入只存意图摘要，不保存路径、命令、日志或凭据。
+终态冻结，GET 不修复、不取当前历史或进程推断成功。完整输入、七字段公开 DTO、
+状态和错误边界见 [调试原结果契约](SCRIPT_DEBUG_ACTION_RESULTS.md)。
+
 ## 测试入口
 
 当前 schema 迁移测试在 `tests/test_schema_migration.py`。

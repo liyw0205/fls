@@ -2,7 +2,8 @@ import json
 import re
 import uuid
 
-from flask import jsonify, request
+from flask import current_app, g, jsonify, make_response, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import bp
 from .debug import (
@@ -19,6 +20,10 @@ from .debug import (
     request_debug_stop,
 )
 from ...directory_jobs import directory_job_operation
+from ...action_receipts import _unique
+from ...script_debug_actions import (
+    DebugActionError, finish, original_result, prepare, public_receipt, valid_id,
+)
 from .helpers import script_rel_path
 from ...models import TASKS_MUTATION_LOCK
 from ...paths import SCRIPT_DIR
@@ -54,16 +59,75 @@ def _json_body():
         return None, _error("请求必须使用 JSON", 415, "json_required")
     if request.content_length is not None and request.content_length > SCRIPT_DEBUG_BODY_MAX_BYTES:
         return None, _error("请求内容超过限制", 413, "request_too_large")
-    raw = request.stream.read(SCRIPT_DEBUG_BODY_MAX_BYTES + 1)
+    request.max_content_length = SCRIPT_DEBUG_BODY_MAX_BYTES
+    try:
+        raw = request.get_data(cache=True)
+    except RequestEntityTooLarge:
+        return None, _error("请求内容超过限制", 413, "request_too_large")
     if len(raw) > SCRIPT_DEBUG_BODY_MAX_BYTES:
         return None, _error("请求内容超过限制", 413, "request_too_large")
     try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (UnicodeDecodeError, ValueError):
         return None, _error("JSON 格式无效", 400, "invalid_json")
     if not isinstance(value, dict):
         return None, _error("请求字段无效", 400, "invalid_body")
     return value, None
+
+
+def _action_context():
+    return getattr(g, "script_debug_action", None)
+
+
+def _recorded_action(action, body, debug_id, callback):
+    context = None
+    try:
+        allowed = {"request_id", "record_result"} | ({"path"} if action == "start" else set())
+        if (body.get("record_result") is not True or set(body) != allowed or request.args
+                or not valid_id(request.headers.get("X-FLS-Installation"))):
+            raise DebugActionError("invalid_debug_action_body", 400)
+        context, created = prepare(body.get("request_id"), action, debug_id, body, current_app.secret_key)
+        if not created:
+            return _response({"ok": True, "receipt": public_receipt(context.row)})
+        g.script_debug_action = context
+        g.script_debug_action_attempted = False
+        response = make_response(callback())
+        payload = response.get_json(silent=True)
+        if context.row["state"] == "prepared":
+            if response.status_code >= 400 and not g.script_debug_action_attempted:
+                code = {404: "not_found", 409: "busy"}.get(response.status_code, "invalid_request")
+                finish(context, "rejected", code)
+            else:
+                finish(context, "unknown", "operation_unavailable")
+        if isinstance(payload, dict):
+            return _response({**payload, "receipt": public_receipt(context.row)}, response.status_code)
+        return response
+    except DebugActionError as exc:
+        payload = {"ok": False, "code": exc.code}
+        if context is not None:
+            payload["receipt"] = public_receipt(context.row)
+        return _response(payload, exc.status)
+
+
+@bp.get("/api/scripts/debug-action-capabilities")
+@directory_job_operation
+def api_script_debug_action_capabilities():
+    if request.args:
+        return _error("查询参数无效", 400, "invalid_debug_action_query")
+    return _response({"ok": True, "capabilities": {"version": 1, "original_results": True,
+        "actions": ["start", "stop"], "max_records": 4096,
+        "max_record_bytes": 16384, "automatic_expiry": False}})
+
+
+@bp.get("/api/scripts/debug-action-requests/<request_id>")
+@directory_job_operation
+def api_script_debug_action_result(request_id):
+    try:
+        if request.args:
+            raise DebugActionError("invalid_debug_action_query", 400)
+        return _response({"ok": True, "receipt": original_result(request_id, current_app.secret_key)})
+    except DebugActionError as exc:
+        return _error("无法读取原调试操作结果", exc.status, exc.code)
 
 
 def _relative_path(raw):
@@ -139,9 +203,24 @@ def api_script_debug_start():
     body, error = _json_body()
     if error:
         return error
+    if "record_result" in body:
+        return _recorded_action("start", body, body.get("request_id"), lambda: _start_native_debug(body))
+    return _start_native_debug(body)
+
+
+def _start_native_debug(body):
+    context = _action_context()
     request_id = body.get("request_id")
     if not isinstance(request_id, str) or not SCRIPT_DEBUG_REQUEST_ID_RE.fullmatch(request_id):
         return _error("request_id 必须为 32 位小写十六进制字符串", 400, "invalid_request_id")
+    if context is None:
+        try:
+            original_result(request_id, current_app.secret_key)
+        except DebugActionError as exc:
+            if exc.code != "debug_receipt_missing":
+                return _error("无法确认原调试操作，未重新启动", exc.status, exc.code)
+        else:
+            return _error("此请求已有独立原结果，请查询原操作", 409, "debug_request_recorded")
     try:
         target, relative = _relative_path(body.get("path"))
     except ValueError as exc:
@@ -152,6 +231,8 @@ def api_script_debug_start():
         if previous is not None:
             if previous.get("rel") != relative:
                 return _error("request_id 已用于不同脚本", 409, "request_id_conflict")
+            if context is not None:
+                finish(context, "unknown", "legacy_request_exists")
             return _response({"ok": True, "replayed": True, "run": _run_payload(previous)})
 
         if not target.exists() or not target.is_file():
@@ -164,15 +245,22 @@ def api_script_debug_start():
             return _error("脚本存在待恢复重命名，请先完成恢复", 409, "rename_recovery_pending")
 
     try:
+        if context is not None:
+            g.script_debug_action_attempted = True
         info = _start_script_debug_run(relative, request_id=request_id)
     except FileNotFoundError:
         return _error("脚本文件不存在", 404, "script_not_found")
     except OSError:
+        if context is not None:
+            return _error("调试受理结果未知，请查询原操作", 503, "debug_operation_unavailable")
         return _error("调试作业无法持久化，未启动脚本", 503, "run_persistence_failed")
     except ValueError as exc:
         return _error(str(exc), 409, "request_or_path_conflict")
 
     replayed = info.get("_replayed", False)
+    if context is not None:
+        finish(context, "unknown" if replayed else "accepted",
+               "legacy_request_exists" if replayed else "start_accepted")
     return _response({"ok": True, "replayed": replayed, "run": _run_payload(info)}, 200 if replayed else 202)
 
 
@@ -206,15 +294,48 @@ def api_script_debug_run(debug_id):
 @bp.route("/api/scripts/debug-runs/<debug_id>/stop", methods=["POST"])
 @directory_job_operation
 def api_script_debug_stop(debug_id):
+    if request.is_json:
+        body, error = _json_body()
+        if error:
+            return error
+        if "record_result" in body:
+            return _recorded_action("stop", body, debug_id, lambda: _stop_native_debug(debug_id))
+    return _stop_native_debug(debug_id)
+
+
+def _stop_native_debug(debug_id):
+    context = _action_context()
     current = _debug_current_record(debug_id)
     if current and current.get("managed"):
         try:
-            current = request_debug_stop(debug_id)
+            if context is None:
+                current = request_debug_stop(debug_id)
+            else:
+                g.script_debug_action_attempted = True
+                current = request_debug_stop(debug_id, request_id=context.row["request_id"])
         except OSError:
+            if context is not None:
+                return _error("停止请求结果未知，请查询原操作", 503, "debug_operation_unavailable")
             return _error("停止请求保存失败，未发送停止信号", 503, "stop_state_persistence_failed")
+        if current is None:
+            if context is not None:
+                return _error("停止请求结果未知，请查询原操作", 503, "debug_operation_unavailable")
+            return _error("调试记录不存在", 404, "run_not_found")
         if current["status"] == "unknown" and not current["active"]:
             return _error("无法确认调试进程结果，未发送停止信号", 409, "process_unavailable", run=_run_payload(current))
+        if context is not None:
+            if current.get("stop_request_id") == context.row["request_id"]:
+                finish(context, "accepted", "stop_requested")
+            elif current["status"] == "stopping":
+                finish(context, "unchanged", "stop_already_requested")
+            elif not current["active"] and current["status"] not in SCRIPT_DEBUG_IN_FLIGHT:
+                finish(context, "unchanged", "already_terminal")
         return _response({"ok": True, "run": _run_payload(current)}, 202 if current["active"] else 200)
+    if context is not None and current is not None:
+        finish(context, "rejected", "unsupported")
+        return _error("旧调试作业不支持独立停止结果，请保留原记录", 409, "unsupported")
+    if context is not None:
+        return _error("调试记录不存在", 404, "run_not_found")
     with SCRIPT_DEBUG_LOCK:
         info = SCRIPT_DEBUG_RUNNING.get(debug_id)
         if info is None:

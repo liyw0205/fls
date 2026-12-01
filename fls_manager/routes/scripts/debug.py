@@ -544,7 +544,7 @@ def _managed_debug_watch(info, proc, log_fp, workspace):
         _finish_managed_debug(info, proc, log_fp, workspace, error=error, returncode=code, stopped=stopped)
 
 
-def request_debug_stop(debug_id):
+def request_debug_stop(debug_id, *, request_id=None):
     with SCRIPT_DEBUG_LOCK:
         info = get_script_debug_run(debug_id)
         if not info:
@@ -556,7 +556,7 @@ def request_debug_stop(debug_id):
             if isinstance(row, dict) and row.get("id") == debug_id:
                 # Only an explicit new POST creates a new attempt after a failed stop.
                 if row.get("status") != "stopping":
-                    row.update(status="stopping", running=True, stop_request_id=uuid.uuid4().hex, updated_at=now_str())
+                    row.update(status="stopping", running=True, stop_request_id=request_id or uuid.uuid4().hex, updated_at=now_str())
                 write_json(SCRIPT_DEBUG_RUNS_FILE, rows)
                 break
         return get_script_debug_run(debug_id)
