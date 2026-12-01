@@ -312,7 +312,7 @@ jobs:
         env:
           PYTHONPATH: .
         run: >-
-          python -m pytest -q
+          python -m pytest -q --durations=20
           tests/test_backup_dependency_process.py
           tests/test_native_dependency_maintenance.py
           tests/test_backup_activity_lease.py
@@ -336,6 +336,49 @@ jobs:
           tests/test_log_file_delete_recovery.py
           tests/test_log_group_delete_recovery.py
           tests/test_directory_process.py
+          tests/test_backup_directory_commit.py
+          tests/test_native_backup_directory_recovery.py
+          tests/test_native_directory_maintenance.py
+          tests/test_native_directory_finalization.py
+          tests/test_native_backup_api.py
+          tests/test_native_restore_identity.py
+          tests/test_backup_restore_recovery.py
+          tests/test_backup_restore_idempotency.py
+          tests/test_auth_backup.py
+          tests/test_native_setup.py
+          tests/test_native_service_info.py
+          tests/test_native_installation_identity.py tests/test_native_action_receipts.py
+          tests/test_safe_source_update.py
+          tests/test_backup_request_recovery.py
+          tests/test_backup_cancel_recovery.py
+          tests/test_backup_file_recovery.py
+          tests/test_backup_orphan_staging.py
+          tests/test_backup_atomic_publication.py
+          tests/test_backup_limits.py
+          tests/test_storage_notify_proxy.py
+          tests/test_history_native_api.py
+          tests/test_native_dashboard.py
+          tests/test_history_performance.py
+          tests/test_native_config_api.py
+          tests/test_config_apply_recovery.py
+          tests/test_native_proxy_checks.py
+          tests/test_fls_startup.py
+  linux_scripts:
+    name: Linux script files and online operations
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install Flask 'APScheduler<4' requests PySocks tzdata qrcode pytest pytest-subtests
+      - name: Verify script files, online operations and existing Web components
+        env:
+          PYTHONPATH: .
+        run: >-
+          python -m pytest -q --durations=20
           tests/test_online_install_directory_jobs.py
           tests/test_online_install_workers.py
           tests/test_online_install_lifecycle.py
@@ -365,33 +408,6 @@ jobs:
           tests/test_script_file_recovery.py
           tests/test_script_import_recovery.py
           tests/test_ui_route_components.py
-          tests/test_backup_directory_commit.py
-          tests/test_native_backup_directory_recovery.py
-          tests/test_native_directory_maintenance.py
-          tests/test_native_directory_finalization.py
-          tests/test_native_backup_api.py
-          tests/test_native_restore_identity.py
-          tests/test_backup_restore_recovery.py
-          tests/test_backup_restore_idempotency.py
-          tests/test_auth_backup.py
-          tests/test_native_setup.py
-          tests/test_native_service_info.py
-          tests/test_native_installation_identity.py tests/test_native_action_receipts.py
-          tests/test_safe_source_update.py
-          tests/test_backup_request_recovery.py
-          tests/test_backup_cancel_recovery.py
-          tests/test_backup_file_recovery.py
-          tests/test_backup_orphan_staging.py
-          tests/test_backup_atomic_publication.py
-          tests/test_backup_limits.py
-          tests/test_storage_notify_proxy.py
-          tests/test_history_native_api.py
-          tests/test_native_dashboard.py
-          tests/test_history_performance.py
-          tests/test_native_config_api.py
-          tests/test_config_apply_recovery.py
-          tests/test_native_proxy_checks.py
-          tests/test_fls_startup.py
   windows_tasks:
     name: Windows task execution and receipts
     runs-on: windows-latest
