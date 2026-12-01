@@ -1,3 +1,4 @@
+import contextlib
 import json
 import subprocess
 import sys
@@ -37,16 +38,18 @@ class NativeRestoreCompletionTests(unittest.TestCase):
             headers = {'X-CSRF-Token': login.json['csrf_token']}
             request_id = '2' * 32
             entered, release = threading.Event(), threading.Event()
-            finish = api.backup_commit.finish
+            commit_access = api._native_restore_commit_access
 
-            def gated_finish(*args, **kwargs):
-                if threading.current_thread().name.startswith('backup-native-restore-'):
+            @contextlib.contextmanager
+            def gated_access(*, recovery=False):
+                if recovery:
                     entered.set()
                     if not release.wait(10):
                         raise AssertionError('fixture directory cleanup gate timed out')
-                return finish(*args, **kwargs)
+                with commit_access(recovery=recovery):
+                    yield
 
-            with patch.object(api.backup_commit, 'finish', side_effect=gated_finish):
+            with patch.object(api, '_native_restore_commit_access', gated_access):
                 try:
                     submitted = client.post('/api/backup/native/restores', json={
                         'request_id': request_id, 'preflight_id': '1' * 32,

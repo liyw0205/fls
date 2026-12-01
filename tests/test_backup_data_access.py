@@ -274,6 +274,124 @@ class BackupDataAccessTests(unittest.TestCase):
                 self.assertEqual(commit.call_count, 1)
                 self.assertEqual(receipt, native_api._native_restore_path(request_id).read_bytes())
 
+    def test_native_restore_cleanup_waits_for_short_readers_and_preserves_evidence_on_timeout(self):
+        for item in ("data", "scripts"):
+            for timeout in (False, True):
+                with self.subTest(item=item, timeout=timeout), isolated_app() as (app, base):
+                    from fls_manager import backup_commit, models, native_sessions, storage
+                    from fls_manager.data_access import directory_access, PanelStorageBusy
+                    from fls_manager.routes.backup import native_api, restore
+
+                    case = native_tests.NativeBackupApiTests()
+                    client = case.client(app)
+                    preflight_id, request_id = "1" * 32, "2" * 32
+                    prepared = case.submit_preflight(client, preflight_id)
+                    self.assertEqual(prepared.status_code, 200, prepared.json)
+                    digest = prepared.json["preflight"]["archive_sha256"]
+                    pending = []
+                    with patch.object(threading.Thread, "start", autospec=True,
+                                      side_effect=lambda thread: pending.append(thread)):
+                        accepted = case.submit_restore(client, request_id, preflight_id, digest, items=(item,))
+                    self.assertEqual(accepted.status_code, 202, accepted.json)
+                    self.assertEqual(len(pending), 1)
+                    worker = pending[0]
+                    committed, cleanup, contention = threading.Event(), threading.Event(), threading.Event()
+                    commit_access = native_api._native_restore_commit_access
+
+                    @contextlib.contextmanager
+                    def gated_access(*args, **kwargs):
+                        with commit_access(*args, **kwargs):
+                            yield
+                        if not kwargs.get("recovery"):
+                            committed.set()
+                            if not cleanup.wait(10):
+                                raise AssertionError("cleanup gate was not released")
+
+                    @contextlib.contextmanager
+                    def observed_access(*args, **kwargs):
+                        try:
+                            with directory_access(*args, **kwargs):
+                                yield
+                        except PanelStorageBusy:
+                            contention.set()
+                            raise
+
+                    # Import the reader before the transaction; enter its shared lease
+                    # only after commit releases all model, storage and data locks.
+                    body = (
+                        "print('ready',flush=True)\nsys.stdin.readline()\n"
+                        "with directory_access():\n"
+                        " assert DATA_DIR.is_dir()\n"
+                        " print('reading',flush=True)\n sys.stdin.readline()\n"
+                    )
+                    with self.paused_process(body) as (reader, output, _), patch.object(
+                        native_api, "_native_restore_commit_access", gated_access,
+                    ), patch.object(native_api, "directory_access", observed_access), patch.object(
+                        backup_commit, "directory_access", observed_access,
+                    ), patch.object(native_api, "RESTORE_COMMIT_WAIT_SECONDS", 0.05 if timeout else 1), patch.object(
+                        restore, "_commit_restore_directories", wraps=restore._commit_restore_directories,
+                    ) as commit:
+                        try:
+                            worker.start()
+                            self.assertTrue(committed.wait(5), "restore never completed its commit")
+                            reader.stdin.write("\n")
+                            reader.stdin.flush()
+                            deadline = time.monotonic() + 5
+                            while time.monotonic() < deadline:
+                                output.seek(0)
+                                if b"reading\n" in output.read().replace(b"\r\n", b"\n"):
+                                    break
+                                self.assertIsNone(reader.poll(), "reader exited before acquiring its lease")
+                                time.sleep(0.01)
+                            else:
+                                self.fail("reader did not acquire its post-commit lease")
+                            transaction = backup_commit.read(base, request_id)
+                            self.assertEqual(transaction["outcome"], "restored")
+                            journal = base / backup_commit.JOURNAL_NAME / (request_id + ".json")
+                            before = journal.read_bytes()
+                            cleanup.set()
+                            self.assertTrue(contention.wait(5), "cleanup never encountered the reader")
+                            for lock in (native_api.RESTORE_LOCK, models.COLLECTION_MUTATION_LOCK,
+                                         models.TASKS_MUTATION_LOCK, storage._STORAGE_LOCK,
+                                         native_sessions.NATIVE_SESSION_LOCK):
+                                self.assertTrue(lock.acquire(blocking=False), "cleanup wait holds a data lock")
+                                lock.release()
+                            if timeout:
+                                worker.join(5)
+                                self.assertFalse(worker.is_alive(), "cleanup wait was not bounded")
+                                self.assertEqual(journal.read_bytes(), before)
+                                for entry in transaction["entries"]:
+                                    self.assertTrue((base / entry["workspace"]).is_dir())
+                        finally:
+                            cleanup.set()
+                            reader.communicate("\n", timeout=10)
+                            worker.join(5)
+                            self.assertFalse(worker.is_alive(), "restore worker did not release its lease")
+
+                        row = native_api._read_native_restore(request_id)
+                        self.assertEqual(row["state"], "restored", row)
+                        self.assertEqual(commit.call_count, 1)
+                        self.assertNotIn(request_id, native_api.RESTORE_ACTIVE)
+                        self.assertFalse(native_api._process_lease_held(native_api.RESTORE_PROCESS_LOCK_PATH, shared=True))
+                        target = base / ("data/config.json" if item == "data" else "scripts/example.py")
+                        self.assertEqual(target.read_bytes(), b'{"theme":"dark"}' if item == "data" else b"print('ok')\n")
+                        receipt = native_api._native_restore_path(request_id).read_bytes()
+                        replay = case.submit_restore(client, request_id, preflight_id, digest, items=(item,))
+                        self.assertEqual(replay.status_code, 200, replay.json)
+                        self.assertTrue(replay.json["replayed"])
+                        self.assertEqual(commit.call_count, 1)
+                        self.assertEqual(native_api._native_restore_path(request_id).read_bytes(), receipt)
+                        self.assertEqual(replay.json["restore"]["directory_recovery_required"], timeout)
+                        if timeout:
+                            recovered = client.post(
+                                f"/api/backup/native/restores/{request_id}/recover-directories",
+                                json={"confirm": True}, headers=case.headers(),
+                            )
+                            self.assertEqual(recovered.status_code, 200, recovered.json)
+                            self.assertEqual(recovered.json["restore"]["state"], "restored")
+                        self.assertEqual(backup_commit.pending(base), [])
+                        self.assertEqual(commit.call_count, 1)
+
     def test_native_restore_reader_timeout_preserves_data_and_never_replays_commit(self):
         with isolated_app() as (app, base):
             from fls_manager import storage

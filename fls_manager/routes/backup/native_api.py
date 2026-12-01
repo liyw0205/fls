@@ -2161,13 +2161,13 @@ def _create_native_restore(body, *, action_context=None):
 
 
 @contextmanager
-def _native_restore_commit_access():
+def _native_restore_commit_access(*, recovery=False):
     # Wait for short session/read leases before taking any model or storage lock.
     with ExitStack() as access:
         deadline = time.monotonic() + RESTORE_COMMIT_WAIT_SECONDS
         while True:
             try:
-                access.enter_context(directory_access(exclusive=True))
+                access.enter_context(directory_access(exclusive=True, recovery=recovery))
                 break
             except PanelStorageBusy:
                 remaining = deadline - time.monotonic()
@@ -2257,7 +2257,8 @@ def _run_native_restore(app, request_id, process_lease_fd=None):
                 transaction["outcome"] == "restored" and record["state"] == "restored"
                 or transaction["outcome"] == "not_applied" and record["state"] == "failed" and record["live_state_unchanged"]
             ):
-                backup_commit.finish(backup.BASE_DIR, request_id)
+                with _native_restore_commit_access(recovery=True):
+                    backup_commit.finish(backup.BASE_DIR, request_id)
         except Exception:
             pass
         for entry in staged:
