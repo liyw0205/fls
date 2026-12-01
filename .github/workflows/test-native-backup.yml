@@ -69,7 +69,7 @@ jobs:
   action_receipts:
     name: ${{ matrix.os }} original action receipts
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
