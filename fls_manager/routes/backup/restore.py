@@ -1035,14 +1035,14 @@ def _rollback_runtime_identity_files(source_data, destination_data, moved):
         moved.pop()
 
 
-def _commit_restore_directories(entries, *, preserve_runtime_identity=False, request_id=None):
+def _commit_restore_directories(entries, *, preserve_runtime_identity=False, request_id=None, before_move=None):
     with directory_access(exclusive=True):
         return _commit_restore_directories_locked(
-            entries, preserve_runtime_identity=preserve_runtime_identity, request_id=request_id,
+            entries, preserve_runtime_identity=preserve_runtime_identity, request_id=request_id, before_move=before_move,
         )
 
 
-def _commit_restore_directories_locked(entries, *, preserve_runtime_identity=False, request_id=None):
+def _commit_restore_directories_locked(entries, *, preserve_runtime_identity=False, request_id=None, before_move=None):
     if request_id is not None:
         from ... import backup_commit
         if not preserve_runtime_identity:
@@ -1052,10 +1052,12 @@ def _commit_restore_directories_locked(entries, *, preserve_runtime_identity=Fal
             if entry["target"] == DATA_DIR:
                 names.update(_runtime_identity_names(DATA_DIR, entry["staged"]))
         try:
-            backup_commit.commit(BASE_DIR, request_id, entries, names)
+            backup_commit.commit(BASE_DIR, request_id, entries, names, before_move=before_move)
         except backup_commit.DirectoryCommitError as exc:
             raise BackupRestoreWriteError(str(exc), exc.live_state_unchanged) from exc
         return
+    if before_move is not None:
+        raise RuntimeError("recovery authorization requires a journaled restore")
     try:
         for entry in entries:
             target = entry["target"]

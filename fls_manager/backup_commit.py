@@ -295,12 +295,12 @@ def _recover(base, request_id):
     return "not_applied"
 
 
-def commit(base, request_id, entries, identity_names):
+def commit(base, request_id, entries, identity_names, *, before_move=None):
     with directory_access(base, exclusive=True):
-        return _commit(base, request_id, entries, identity_names)
+        return _commit(base, request_id, entries, identity_names, before_move=before_move)
 
 
-def _commit(base, request_id, entries, identity_names):
+def _commit(base, request_id, entries, identity_names, *, before_move=None):
     base = Path(base)
     if pending(base):
         raise DirectoryCommitError("a previous directory transaction requires recovery", True)
@@ -337,6 +337,10 @@ def _commit(base, request_id, entries, identity_names):
         entry["preserve_workspace"] = True
     try:
         _write(base, row)
+        if before_move is not None:
+            before_move(row)
+            if read(base, request_id) != row:
+                raise RuntimeError("prepared transaction changed before directory move")
         for entry in row["entries"]:
             target, previous, replacement = _locations(base, entry)
             if entry["original"] is not None:

@@ -24,7 +24,7 @@ from .dependency_process import DependencyProcess, cleanup_previous_process
 from . import dependency_evidence, dependency_maintenance, directory_evidence
 from ...storage import storage_transaction, write_json
 from ...sensitive import mask_sensitive_text
-from ... import backup_actions, backup_commit
+from ... import backup_actions, backup_commit, backup_recovery_auth
 from ...directory_jobs import directory_job_operation, start_directory_job
 from ...data_access import directory_access, PanelStorageBusy
 from ...backup_lease import try_process_lease as _try_process_lease, release_process_lease as _release_process_lease
@@ -2084,6 +2084,7 @@ def _create_native_restore(body, *, action_context=None):
                 required += _directory_bytes(backup.DATA_DIR if item == "data" else backup.SCRIPT_DIR)
             if shutil.disk_usage(backup.BASE_DIR).free < required:
                 return _error("insufficient_restore_storage", "面板剩余空间不足，未提交恢复", 507)
+            recovery_owner = backup_recovery_auth.capture_owner(backup.BASE_DIR) if "data" in items else None
             if not backup.try_begin_restore_activity(process_lease_fd=restore_lease_fd):
                 _release_process_lease(restore_lease_fd)
                 restore_lease_fd = None
@@ -2128,6 +2129,7 @@ def _create_native_restore(body, *, action_context=None):
             worker = threading.Thread(
                 target=_run_native_restore,
                 args=(app, request_id, restore_lease_fd),
+                kwargs={"recovery_owner": recovery_owner} if recovery_owner is not None else {},
                 name="backup-native-restore-" + request_id[:8],
                 daemon=True,
             )
@@ -2177,7 +2179,7 @@ def _native_restore_commit_access(*, recovery=False):
         yield
 
 
-def _run_native_restore(app, request_id, process_lease_fd=None):
+def _run_native_restore(app, request_id, process_lease_fd=None, *, recovery_owner=None):
     from . import restore as legacy_restore
     from ... import models
     from ...native_sessions import NATIVE_SESSION_LOCK
@@ -2223,7 +2225,14 @@ def _run_native_restore(app, request_id, process_lease_fd=None):
             with _native_restore_commit_access(), RESTORE_LOCK, models.COLLECTION_MUTATION_LOCK, models.TASKS_MUTATION_LOCK, storage_transaction(), NATIVE_SESSION_LOCK:
                 _restore_record_update(request_id, state="committing", live_state_unchanged=False)
                 commit_attempted = True
-                legacy_restore._commit_restore_directories(staged, preserve_runtime_identity=True, request_id=request_id)
+                authorization = {}
+                if recovery_owner is not None:
+                    authorization["before_move"] = lambda transaction: backup_recovery_auth.issue_grant(
+                        backup.BASE_DIR, transaction, recovery_owner, key=app.secret_key,
+                    )
+                legacy_restore._commit_restore_directories(
+                    staged, preserve_runtime_identity=True, request_id=request_id, **authorization,
+                )
                 directories_restored = True
                 _restore_record_update(request_id, state="restored", live_state_unchanged=False,
                                        scheduler_state="pending" if "data" in record["restore_items"] else "not_required",

@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from flask import current_app, request
 
 from .paths import DATA_DIR
-from .config import load_auth_config
+from .config import fls_get_admin_token, load_auth_config
 from .data_access import directory_access, PanelStorageBusy
 from .storage import storage_transaction
 
@@ -159,6 +159,56 @@ def native_session_from_request(token=None):
     except PanelStorageBusy:
         pass
     return None
+
+
+def capture_recovery_identity():
+    """Carry only digests from a verified native request into its restore worker."""
+    header_token = request.headers.get("X-Token", "")
+    if (header_token and hmac.compare_digest(header_token, fls_get_admin_token())) or "token" in request.args:
+        return None
+    session_id = request.cookies.get(NATIVE_SESSION_COOKIE, "")
+    if not session_id:
+        return None
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError("invalid native recovery session")
+    with _database(read_only=True) as connection:
+        if connection is None:
+            raise ValueError("native recovery session unavailable")
+        row = connection.execute(
+            "SELECT * FROM native_sessions WHERE session_hash = ?", (_session_hash(session_id),),
+        ).fetchone()
+        fingerprint = _token_fingerprint(fls_get_admin_token())
+        if (row is None or not row["verified"] or row["expires_at"] <= int(time.time())
+                or not hmac.compare_digest(row["token_fingerprint"], fingerprint)):
+            raise ValueError("native recovery session no longer valid")
+        csrf = request.headers.get("X-CSRF-Token", "")
+        if not csrf or not hmac.compare_digest(csrf, row["csrf_token"]):
+            raise ValueError("native recovery CSRF mismatch")
+        return {"session_hash": row["session_hash"],
+                "csrf_digest": hashlib.sha256(csrf.encode("utf-8")).hexdigest(),
+                "credential_fingerprint": fingerprint, "expires_at": int(row["expires_at"])}
+
+
+def recovery_identity_valid(identity):
+    """Recheck the original live session before any authentication data moves."""
+    fields = {"session_hash", "csrf_digest", "credential_fingerprint", "expires_at"}
+    if (not isinstance(identity, dict) or set(identity) != fields
+            or type(identity["expires_at"]) is not int
+            or any(not isinstance(identity[key], str) or not re.fullmatch(r"[a-f0-9]{64}", identity[key])
+                   for key in fields - {"expires_at"})):
+        return False
+    with _database(read_only=True) as connection:
+        if connection is None:
+            return False
+        row = connection.execute(
+            "SELECT * FROM native_sessions WHERE session_hash = ?", (identity["session_hash"],),
+        ).fetchone()
+        return (row is not None and bool(row["verified"])
+                and row["expires_at"] == identity["expires_at"] > int(time.time())
+                and hmac.compare_digest(row["token_fingerprint"], identity["credential_fingerprint"])
+                and hmac.compare_digest(row["token_fingerprint"], _token_fingerprint(fls_get_admin_token()))
+                and hmac.compare_digest(hashlib.sha256(row["csrf_token"].encode("utf-8")).hexdigest(),
+                                        identity["csrf_digest"]))
 
 
 def mark_native_session_verified(native_session, token):
