@@ -3,6 +3,7 @@ import json
 import tarfile
 import threading
 import unittest
+from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -107,6 +108,48 @@ class BackupRequestRecoveryTests(unittest.TestCase):
             self.assertEqual(start.call_count, 1)
             self.assertFalse((base / "data/backup_requests" / ("d" * 32 + ".json")).exists())
             self.assertEqual(set(backup.BACKUP_JOBS), {job_id})
+
+    def test_released_android_data_sync_uses_web_login_and_downloads_archive(self):
+        from tests.test_auth_backup import csrf_token_from_html
+        with isolated_app() as (app, base), self.inline_worker() as start:
+            marker = base / "data/legacy-sync.txt"
+            marker.write_bytes(b"original data")
+            client = app.test_client()
+            login = client.get("/login")
+            response = client.post("/login", data={
+                "token": TOKEN, "csrf_token": csrf_token_from_html(login.text)
+            })
+            self.assertEqual(response.status_code, 302)
+            page = client.get("/backup")
+            self.assertEqual(page.status_code, 200)
+            headers = {"X-CSRF-Token": csrf_token_from_html(page.text), "Accept": "application/json"}
+            path = "/api/backup/create"
+            for form in ({"items": "scripts"}, {"items": ["data", "scripts"]},
+                         {"items": ["data", "data"]}, {"items": "data", "request_id": ""},
+                         {"items": "data", "confirm_retry": "1"}):
+                with self.subTest(form=form):
+                    self.assertEqual(client.post(path, data=form, headers=headers).status_code, 400)
+            self.assertEqual(client.post(path, data={"items": "data"}).status_code, 400)
+            self.assertEqual(client.post(path, json={"items": ["data"]}, headers=headers).status_code, 400)
+            self.assertEqual(client.post(path, data={"items": "data"},
+                                         headers={**headers, "X-Token": TOKEN}).status_code, 400)
+            start.assert_not_called()
+            created = client.post(path, data={"items": "data"}, headers=headers)
+            self.assertEqual(created.status_code, 200, created.json)
+            self.assertTrue(created.json["ok"])
+            job_id = created.json["job_id"]
+            self.assertRegex(job_id, r"^[0-9a-f]{32}$")
+            job = client.get("/api/backup/job/" + job_id).json
+            self.assertTrue(job["ok"])
+            self.assertFalse(job["running"])
+            self.assertEqual(job["status"], "已完成")
+            with client.get("/backup/download/" + job["filename"]) as download:
+                self.assertEqual(download.status_code, 200)
+                self.assertEqual(len(download.data), job["size"])
+                with tarfile.open(fileobj=BytesIO(download.data), mode="r:gz") as archive:
+                    self.assertEqual(archive.extractfile("data/legacy-sync.txt").read(), marker.read_bytes())
+                    self.assertFalse(any(name.startswith("scripts/") for name in archive.getnames()))
+            start.assert_called_once()
 
     def test_bounded_history_keeps_active_unknown_and_cleanup_jobs_recoverable(self):
         with isolated_app() as (app, base):
