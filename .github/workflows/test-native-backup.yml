@@ -50,6 +50,7 @@ jobs:
         run: >-
           python -m pytest -v --durations=10 -o faulthandler_timeout=60 tests/test_fixture_paths.py tests/test_native_storage_busy.py
           tests/test_native_dashboard.py
+          tests/test_native_script_download.py
           tests/test_native_setup.py
           tests/test_native_service_info.py
           tests/test_panel_instance_identity.py
@@ -417,6 +418,7 @@ jobs:
           tests/test_native_script_repo_pull_api.py
           tests/test_native_script_import_api.py
           tests/test_native_script_files_api.py
+          tests/test_native_script_download.py
           tests/test_script_file_recovery.py
           tests/test_script_import_recovery.py
           tests/test_ui_route_components.py
