@@ -1,5 +1,6 @@
 from .bp import bp
 import os
+import errno
 import json
 import hashlib
 import stat
@@ -21,6 +22,7 @@ from flask import request, Response, redirect, url_for, jsonify, abort
 
 from ...paths import BASE_DIR, DATA_DIR, SCRIPT_DIR, LOG_DIR
 from ... import backup_commit
+from ...atomic_move import rename_no_replace
 from ...log_access import open_log_file
 from ...install_process import InstallProcess
 from ...backup_lease import try_process_lease, release_process_lease
@@ -282,6 +284,7 @@ def _backup_job_snapshot(info):
         "running",
         "status",
         "filename",
+        "file_version",
         "size",
         "size_text",
         "error",
@@ -674,8 +677,15 @@ def _publish_backup_archive(staged, target):
     try:
         if os.name == "nt":
             os.rename(staged, target)
+        elif not hasattr(os, "link"):
+            if not rename_no_replace(staged, target):
+                raise OSError(errno.ENOTSUP, "atomic no-replace publication unavailable")
         else:
-            os.link(staged, target, follow_symlinks=False)
+            try:
+                os.link(staged, target, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP) or not rename_no_replace(staged, target):
+                    raise
     except OSError as exc:
         try:
             actual = target.lstat()
@@ -782,6 +792,15 @@ def _create_backup_worker(job_id, items, cancel_event):
                 cancelled_after_finish = False
                 publication_warning = _publish_backup_archive(staged, target)
                 published = True
+                # Publication can change ctime when the staging hard link is removed.
+                try:
+                    final_stat = target.lstat()
+                except OSError as exc:
+                    raise BackupArchivePublishUnknown("无法核对已发布归档的文件身份") from exc
+                if (not stat.S_ISREG(final_stat.st_mode) or not os.path.samestat(final_stat, archive_stat)
+                        or final_stat.st_size != archive_stat.st_size
+                        or final_stat.st_mtime_ns != archive_stat.st_mtime_ns):
+                    raise BackupArchivePublishUnknown("归档发布后文件身份已改变")
                 try:
                     staged_cleanup_pending = staged.exists()
                 except OSError:
@@ -794,6 +813,7 @@ def _create_backup_worker(job_id, items, cancel_event):
                     "running": False,
                     "status": "已完成",
                     "filename": target.name,
+                    "file_version": backup_file_version(final_stat),
                     "size": archive_stat.st_size,
                     "size_text": fmt_size(archive_stat.st_size),
                     "error": publication_warning,

@@ -235,6 +235,9 @@ def _job_payload(info, *, live=False):
         "cancel_requested": info.get("cancel_requested") is True,
         "cancel_allowed": bool(live and active and info["id"] in backup.BACKUP_CANCEL_EVENTS),
         "filename": filename,
+        **({"file_version": info["file_version"]} if state == "succeeded" and filename
+           and isinstance(info.get("file_version"), str)
+           and re.fullmatch(r"[a-f0-9]{64}", info["file_version"]) else {}),
         "size_bytes": size,
         "created_at": str(info.get("created_at") or "")[:64],
         "updated_at": str(info.get("updated_at") or "")[:64],
@@ -842,6 +845,7 @@ def api_backup_native_capabilities():
         "entry_limit": backup.MAX_BACKUP_ARCHIVE_ENTRIES,
         "job_page_limit": 100,
         "file_page_limit": 100,
+        "job_file_version_enabled": True,
         "preflight_enabled": True,
         "preflight_limit": 2,
         "preflight_ttl_seconds": PREFLIGHT_TTL_SECONDS,
@@ -1551,9 +1555,13 @@ def api_backup_native_download(filename):
                 return _error("stale_file", "备份文件已变化，请刷新列表后重新选择", 409)
             source = backup.open_backup_entry(directory, filename)
         try:
+            opened = os.fstat(source.fileno())
+            if backup.backup_file_version(opened) != version:
+                source.close()
+                return _error("stale_file", "备份文件已变化，请刷新列表后重新选择", 409)
             response = send_file(source, mimetype="application/gzip", as_attachment=True,
                                  download_name=filename, conditional=False)
-            response.content_length = os.fstat(source.fileno()).st_size
+            response.content_length = opened.st_size
             response.headers["Cache-Control"] = "no-store"
             response.call_on_close(source.close)
             return response

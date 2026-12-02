@@ -151,6 +151,38 @@ class BackupRequestRecoveryTests(unittest.TestCase):
                     self.assertFalse(any(name.startswith("scripts/") for name in archive.getnames()))
             start.assert_called_once()
 
+    def test_native_job_keeps_the_published_archive_version_after_restart(self):
+        with isolated_app() as (app, base), self.inline_worker() as start:
+            from fls_manager.routes.backup import _common as backup
+            client = app.test_client()
+            headers = {"X-Token": TOKEN}
+            prefix = "/api/backup/native"
+            self.assertTrue(client.get(f"{prefix}/capabilities", headers=headers).json["job_file_version_enabled"])
+            request_id = "4" * 32
+            (base / "data/source.txt").write_bytes(b"sync this data")
+            created = client.post(f"{prefix}/jobs", headers=headers, json={
+                "request_id": request_id, "items": ["data"],
+            })
+            self.assertEqual(created.status_code, 200, created.json)
+            backup.BACKUP_JOBS.clear()
+            path = f"{prefix}/jobs/{request_id}"
+            job = client.get(path, headers=headers).json["job"]
+            self.assertEqual((job["status"], job["items"]), ("succeeded", ["data"]))
+            self.assertRegex(job["file_version"], r"^[a-f0-9]{64}$")
+            download = f"{prefix}/files/{job['filename']}/download?version={job['file_version']}"
+            with client.get(download, headers=headers) as response:
+                self.assertEqual(response.status_code, 200, response.status)
+                with tarfile.open(fileobj=BytesIO(response.data), mode="r:gz") as archive:
+                    self.assertEqual(archive.extractfile("data/source.txt").read(), b"sync this data")
+            (backup.BACKUP_DIR / job["filename"]).write_bytes(b"replacement")
+            self.assertEqual(client.get(path, headers=headers).json["job"]["file_version"], job["file_version"])
+            self.assertEqual(client.get(download, headers=headers).status_code, 409)
+            stored = json.loads(backup.BACKUP_JOBS_FILE.read_text())
+            del stored[request_id]["file_version"]
+            backup.BACKUP_JOBS_FILE.write_text(json.dumps(stored))
+            self.assertNotIn("file_version", client.get(path, headers=headers).json["job"])
+            start.assert_called_once()
+
     def test_bounded_history_keeps_active_unknown_and_cleanup_jobs_recoverable(self):
         with isolated_app() as (app, base):
             from fls_manager.routes.backup import _common as backup
