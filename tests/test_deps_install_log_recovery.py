@@ -1575,6 +1575,15 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
             self.assertNotIn('<form class="inline-form install-retry-form"', parent_log_body)
             self.assertIn("查看已提交重试", parent_log_body)
             self.assertIn(f"/deps/install-log/{child_id}?back=/deps/install-history", parent_log_body)
+            for install_id, expected in ((parent_id, parent), (child_id, child)):
+                with self.subTest(log_install_id=install_id):
+                    log = client.get(
+                        f"/api/deps/install-log/{install_id}", headers={"X-Token": TOKEN},
+                    )
+                    self.assertEqual(log.status_code, 200)
+                    self.assertEqual(log.json.get("retry_relations"), expected["retry_relations"])
+                    self.assertEqual(log.json.get("retry_relation_diagnostic"), "")
+                    self.assertIn("failure", log.json["log"])
             child_log_page = client.get(
                 f"/deps/install-log/{child_id}", headers={"X-Token": TOKEN},
             )
@@ -1601,6 +1610,17 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
             self.assertFalse(item["recovery_available"])
             self.assertEqual(item["retry_relations"], [])
             self.assertIn("缺失或不匹配", item["retry_relation_diagnostic"])
+            log_file.write_text("original failure\n", encoding="utf-8")
+            log = client.get(
+                f"/api/deps/install-log/{parent_id}", headers={"X-Token": TOKEN},
+            )
+            self.assertEqual(log.status_code, 200)
+            self.assertEqual(log.json.get("retry_relations"), [])
+            self.assertEqual(
+                log.json.get("retry_relation_diagnostic"), item["retry_relation_diagnostic"],
+            )
+            self.assertFalse(log.json["recovery_available"])
+            self.assertIn("original failure", log.json["log"])
             page = client.get("/deps/install-history", headers={"X-Token": TOKEN})
             self.assertIn("missing-retry-child", page.get_data(as_text=True))
 

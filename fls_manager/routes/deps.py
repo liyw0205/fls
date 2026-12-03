@@ -2197,6 +2197,8 @@ def api_deps_install_log(install_id):
     history_payload = _install_history_payload(history_info, {})
     result["retry_of"] = info.get("retry_of", "")
     result["retried_by"] = info.get("retried_by", "")
+    result["retry_relations"] = history_payload["retry_relations"]
+    result["retry_relation_diagnostic"] = history_payload["retry_relation_diagnostic"]
     result["retry_available"] = bool(
         history_payload["retry_available"]
         and not result.get("receipt_pending")
