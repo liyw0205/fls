@@ -26,6 +26,7 @@ from ..utils import h, get_back_url
 from ..paths import BASE_DIR, DATA_DIR, LOG_DIR, SCRIPT_DIR
 from ..config import get_host, get_port, fls_get_admin_token, panel_now, get_panel_timezone_text
 from ..sensitive import mask_sensitive_text
+from ..logs import recorded_log_filename
 from ..state import PANEL_START_TIME, PANEL_START_STR
 from ..constants import MAIN_PROCESS_NAME, TASK_PROCESS_PREFIX
 from ..scheduler import get_scheduler_state, reload_scheduler
@@ -380,7 +381,7 @@ def _history_api_item(item):
         value = item.get(key)
         return value if isinstance(value, int) and not isinstance(value, bool) else default
 
-    return {
+    result = {
         "id": text_value("id", 128),
         "task_id": text_value("task_id", 128),
         "task_name": text_value("task_name", 512),
@@ -395,6 +396,10 @@ def _history_api_item(item):
         "max_retries": integer_value("max_retries"),
         "message": text_value("message", 4096),
     }
+    filename = recorded_log_filename(item.get("log_file"))
+    if filename is not None:
+        result["log_filename"] = filename
+    return result
 
 
 def _history_api_filters():

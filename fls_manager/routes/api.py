@@ -22,6 +22,7 @@ from ..task_runner import (
 )
 from ..scheduler import get_scheduler_state, reload_scheduler, scheduler
 from ..utils import now_str
+from ..logs import recorded_log_filename
 from ..notify import (
     NOTIFY_HISTORY_STATUSES,
     load_notify_history,
@@ -432,10 +433,13 @@ def api_task_detail(task_id):
         "id", "start_at", "end_at", "duration_seconds", "return_code",
         "status", "source", "message",
     )
-    history = [
-        {key: row.get(key) for key in history_fields if key in row}
-        for row in task_history_for_task(task_id, 10)
-    ]
+    history = []
+    for row in task_history_for_task(task_id, 10):
+        public = {key: row.get(key) for key in history_fields if key in row}
+        filename = recorded_log_filename(row.get("log_file"))
+        if filename is not None:
+            public["log_filename"] = filename
+        history.append(public)
 
     response = jsonify({
         "ok": True,

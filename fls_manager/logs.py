@@ -12,6 +12,25 @@ MAX_TAIL_LINES = 5000
 MAX_TAIL_BYTES = 1024 * 1024
 TAIL_TRUNCATION_NOTICE = "===== 日志过长，已省略超出读取范围的内容 ====="
 
+def recorded_log_filename(value):
+    """Expose a recorded local log reference without scanning or reading files."""
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        return None
+    path = Path(value)
+    if ".." in path.parts:
+        return None
+    if path.is_absolute():
+        if os.path.normcase(str(path.parent)) != os.path.normcase(str(LOG_DIR)):
+            return None
+        name = path.name
+    else:
+        name = value
+    if (len(name) > 255 or name != name.strip() or not name.endswith(".log")
+        or any(char in name for char in ("/", "\\", ":")) or not name.isprintable()
+        or mask_sensitive_text(name) != name):
+        return None
+    return name
+
 def log_file_for_task(task):
     display_name = task.get("name") or Path(task.get("command", "task")).stem or "未命名任务"
     name = safe_name(display_name)
