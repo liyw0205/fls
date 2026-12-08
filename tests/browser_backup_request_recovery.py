@@ -6,14 +6,23 @@ import io
 import json
 import tarfile
 import subprocess
+import sys
 import tempfile
 import threading
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 from tools.browser_regression import seed_browser_fixture, TOKEN, find_playwright_core, find_chromium
 
 
 def main():
+    if os.environ.get("FLS_BACKUP_RESTORE") and not os.environ.get("FLS_BACKUP_RESTORE_VIEWPORT"):
+        # Each restore ends with unresolved dependency history, so share no fixture between viewports.
+        for width in (390, 1280):
+            env = dict(os.environ, FLS_BACKUP_RESTORE_VIEWPORT=str(width))
+            subprocess.run([sys.executable, "-m", "tests.browser_backup_request_recovery"], env=env, check=True)
+        return
     playwright, chromium = find_playwright_core(), find_chromium()
     if not playwright or not chromium:
         raise SystemExit("Set FLS_PLAYWRIGHT_CORE and FLS_CHROMIUM")
@@ -63,28 +72,36 @@ def main():
             mode = fault.get("atomic_publish")
             if not mode:
                 return publish_archive(staged, target)
-            link, lstat = backup.os.link, Path.lstat
+            lstat = Path.lstat
             attempted = False
 
-            def replace_with_fault(source, destination, *args, **kwargs):
-                nonlocal attempted
-                if Path(source) == staged:
-                    if mode != "before":
-                        link(source, destination, *args, **kwargs)
-                    attempted = True
-                    raise OSError("fixture archive publication fault")
-                return link(source, destination, *args, **kwargs)
+            def inject(operation):
+                def replace_with_fault(source, destination, *args, **kwargs):
+                    nonlocal attempted
+                    if Path(source) == staged:
+                        if mode != "before":
+                            result = operation(source, destination, *args, **kwargs)
+                            if result is False:
+                                return result
+                        attempted = True
+                        raise OSError("fixture archive publication fault")
+                    return operation(source, destination, *args, **kwargs)
+                return replace_with_fault
 
             def verify(path, *args, **kwargs):
                 if mode == "unknown" and attempted and path == target:
                     raise PermissionError("fixture archive confirmation unavailable")
                 return lstat(path, *args, **kwargs)
 
-            backup.os.link, Path.lstat = replace_with_fault, verify
-            try:
+            with ExitStack() as patches:
+                # Instrument the actual publication operation, including the no-link fallback.
+                operations = [(backup.os, "rename")] if os.name == "nt" else [(backup, "rename_no_replace")]
+                if os.name != "nt" and hasattr(backup.os, "link"):
+                    operations.append((backup.os, "link"))
+                for owner, name in operations:
+                    patches.enter_context(patch.object(owner, name, inject(getattr(owner, name))))
+                patches.enter_context(patch.object(Path, "lstat", verify))
                 return publish_archive(staged, target)
-            finally:
-                backup.os.link, Path.lstat = link, lstat
 
         tarfile.TarFile.add, backup._publish_backup_archive = add_to_archive, publish_atomic
 
@@ -132,11 +149,9 @@ def main():
                     state = json.loads(state_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     state = {}
-                if state.get("acknowledged"):
+                if ack_sync_failure["count"] or state.get("acknowledged"):
                     ack_sync_failure["count"] += 1
-                    if ack_sync_failure["count"] <= 2:
-                        raise OSError("fixture acknowledgement directory fsync failure")
-                    ack_sync_failure["enabled"] = False
+                    raise OSError("fixture acknowledgement directory fsync failure")
             return sync_restore_archive_directory()
 
         restore._sync_restore_archive_directory = sync_archive_directory
@@ -182,6 +197,8 @@ def main():
                 fault.update(request.get_json())
                 if fault.get("ack_directory_fsync_failure"):
                     ack_sync_failure.update(enabled=True, count=0)
+                elif fault.get("ack_directory_fsync_failure") is False:
+                    ack_sync_failure["enabled"] = False
                 if fault.get("reset_restore_history"):
                     with backup.BACKUP_RESTORE_REQUEST_LOCK:
                         for path in restore.BACKUP_RESTORE_REQUESTS_DIR.glob("*.json"):
@@ -297,6 +314,7 @@ def main():
                     backup.BACKUP_JOBS.pop(orphan_id, None)
                     fault["orphan_job_id"] = orphan_id
             return jsonify(workers=workers, jobs=list(backup.BACKUP_JOBS.values()), active=backup.ACTIVE_BACKUP_WORKERS,
+                           ack_sync_failure=dict(ack_sync_failure),
                            archive_paused=archive_paused.is_set(), partials=[item.name for item in backup.BACKUP_DIR.glob("*.part")],
                            orphan_job_id=fault.get("orphan_job_id", ""),
                            restores=len(restores), tasks=models.load_tasks(), scheduled=[job.id for job in scheduler.scheduler.get_jobs()],
@@ -307,7 +325,7 @@ def main():
         env = dict(os.environ, FLS_UI_BASE=f"http://127.0.0.1:{server.server_port}", FLS_UI_TOKEN=TOKEN,
                    FLS_PLAYWRIGHT_CORE=str(playwright), FLS_CHROMIUM=str(chromium), FLS_RESTORE_ARCHIVE=base64.b64encode(archive.getvalue()).decode())
         try:
-            script = ARCHIVE_INDEX_SCRIPT if os.environ.get("FLS_BACKUP_ARCHIVE_INDEX") else ATOMIC_SCRIPT if os.environ.get("FLS_BACKUP_ATOMIC") else ROLLBACK_SCRIPT if os.environ.get("FLS_BACKUP_ROLLBACK_RECOVERY") else LIMIT_SCRIPT if os.environ.get("FLS_BACKUP_LIMIT_RECOVERY") else CANCEL_SCRIPT if os.environ.get("FLS_BACKUP_CANCEL") else IDENTITY_SCRIPT if os.environ.get("FLS_RESTORE_IDENTITY") else LOCAL_RESTORE_STATE_SCRIPT if os.environ.get("FLS_BACKUP_RESTORE_LOCAL_STATE") else RESTORE_SCRIPT if os.environ.get("FLS_BACKUP_RESTORE") else SCRIPT
+            script = NAVIGATION_SCRIPT if os.environ.get("FLS_BACKUP_NAVIGATION") else ARCHIVE_INDEX_SCRIPT if os.environ.get("FLS_BACKUP_ARCHIVE_INDEX") else ATOMIC_SCRIPT if os.environ.get("FLS_BACKUP_ATOMIC") else ROLLBACK_SCRIPT if os.environ.get("FLS_BACKUP_ROLLBACK_RECOVERY") else LIMIT_SCRIPT if os.environ.get("FLS_BACKUP_LIMIT_RECOVERY") else CANCEL_SCRIPT if os.environ.get("FLS_BACKUP_CANCEL") else IDENTITY_SCRIPT if os.environ.get("FLS_RESTORE_IDENTITY") else LOCAL_RESTORE_STATE_SCRIPT if os.environ.get("FLS_BACKUP_RESTORE_LOCAL_STATE") else RESTORE_SCRIPT if os.environ.get("FLS_BACKUP_RESTORE") else SCRIPT
             result = subprocess.run(["node", "-e", script], env=env, timeout=180)
             if result.returncode:
                 raise SystemExit(result.returncode)
@@ -316,7 +334,55 @@ def main():
             archive_release.set()
             tarfile.TarFile.add = add_archive
             server.shutdown()
+            server.server_close()
             scheduler.scheduler.shutdown(wait=False)
+
+
+NAVIGATION_SCRIPT = r'''
+const assert=require('node:assert/strict');
+const {chromium}=require(process.env.FLS_PLAYWRIGHT_CORE);
+(async()=>{
+ const browser=await chromium.launch({executablePath:process.env.FLS_CHROMIUM,args:['--no-sandbox']});
+ try{
+  for(const viewport of [{width:390,height:844},{width:1280,height:800}]){
+   const context=await browser.newContext({viewport}),page=await context.newPage();
+   const errors=[],writes=[];page.on('pageerror',error=>errors.push(error.message));
+   page.on('request',request=>{if(request.method()==='POST'&&new URL(request.url()).pathname!='/login')writes.push(request.url());});
+   const base=process.env.FLS_UI_BASE;
+   const navigate=async pathname=>{
+    const close=page.getByRole('button',{name:'关闭浮窗',exact:true});
+    if(await close.isVisible())await close.click();
+    const menu=page.locator('#flsFloatMenuBtn');
+    if(await menu.isVisible())await menu.click();
+    await page.locator('.nav a[href="'+pathname+'"]').click();
+    await page.waitForURL(url=>url.pathname===pathname);
+   };
+   await page.goto(base+'/login');await page.locator('[name="token"]').fill(process.env.FLS_UI_TOKEN);
+   await page.locator('button[type="submit"]').click();await page.waitForURL(url=>url.pathname!='/login');
+   await page.goto(base+'/backup');assert.deepEqual(errors,[]);
+   await page.evaluate(()=>{window.backupNavigationDocument='same-document';});
+   for(let visit=0;visit<2;visit++){
+    await navigate('/');
+    await page.evaluate(()=>{
+     sessionStorage.setItem('fls-backup-request','{broken create');
+     sessionStorage.setItem('fls-backup-delete','{broken delete');
+    });
+    await navigate('/backup');
+    assert.deepEqual(errors,[]);
+    await page.getByRole('button',{name:'刷新备份列表并清理无效请求',exact:true}).waitFor();
+    await page.locator('#backupDeleteRecovery').getByText('本地删除状态损坏',{exact:false}).waitFor();
+    assert.equal(await page.locator('#backupCreateForm button[type="button"]').isDisabled(),true);
+    assert.deepEqual(await page.evaluate(()=>({
+     document:window.backupNavigationDocument,create:sessionStorage.getItem('fls-backup-request'),
+     deletion:sessionStorage.getItem('fls-backup-delete')
+    })),{document:'same-document',create:'{broken create',deletion:'{broken delete'});
+    assert.deepEqual(writes,[]);assert.deepEqual(errors,[]);
+   }
+   await context.close();console.log('backup navigation recovery passed '+viewport.width);
+  }
+ }finally{await browser.close();}
+})().catch(error=>{console.error(error);process.exit(1)});
+'''
 
 
 ARCHIVE_INDEX_SCRIPT = r'''
@@ -368,7 +434,40 @@ const {chromium}=require(process.env.FLS_PLAYWRIGHT_CORE);
    });
    await recovery().getByRole('button',{name:'确认已读并清除维护提示',exact:true}).click();
    await recovery().getByText(/维护提示未能清除.*维护清除确认响应无效/).waitFor();
-   assert.equal((await (await page.request.get(base+'/api/backup/restore-history?limit=100&offset=0',{headers})).json()).maintenance.event_id,maintenanceEventId);
+   const original=await page.request.get(base+'/api/backup/restore/'+archivedRequestId,{headers});
+   assert.equal(original.status(),410);
+   const afterFakeAck=await original.json();
+   assert.equal(afterFakeAck.maintenance.event_id,maintenanceEventId);
+   assert.equal(afterFakeAck.maintenance.acknowledged,true);
+   const syncFailure=(await state()).ack_sync_failure;
+   assert.equal(syncFailure.enabled,true);assert.ok(syncFailure.count>=3);
+   await recovery().getByRole('button',{name:'确认已读并清除维护提示',exact:true}).click();
+   await recovery().getByText(/维护提示未能清除.*HTTP 503/).waitFor();
+
+   // Legacy history compaction detects the continuing sync failure as a new maintenance event.
+   const historyDuringFault=await page.request.get(base+'/api/backup/restore-history?limit=100&offset=0',{headers});
+   assert.equal(historyDuringFault.status(),200);
+   const pendingMaintenance=(await historyDuringFault.json()).maintenance;
+   assert.notEqual(pendingMaintenance.event_id,maintenanceEventId);
+   assert.equal(pendingMaintenance.required,true);assert.equal(pendingMaintenance.acknowledged,false);
+   await recovery().getByRole('button',{name:'确认已读并清除维护提示',exact:true}).click();
+   await recovery().getByText(/维护提示未能清除.*HTTP 409/).waitFor();
+   await recovery().getByText(/归档索引冗余修复尚未完成/).waitFor();
+   assert.equal(await recovery().getByRole('button',{name:'确认已读并清除维护提示',exact:true}).count(),0);
+   await page.getByRole('button',{name:'查询恢复历史',exact:true}).click();
+   await history().getByText(/归档索引冗余修复尚未完成/).waitFor();
+   const pending=await page.evaluate(()=>window.flsRestoreHistoryVerification.maintenance);
+   assert.equal(pending.event_id,pendingMaintenance.event_id);assert.equal(pending.required,true);
+   assert.equal(await history().getByRole('button',{name:'确认已读并清除维护提示',exact:true}).count(),0);
+   assert.equal((await state()).restores,before+1);
+
+   await fixture({ack_directory_fsync_failure:false});
+   await page.getByRole('button',{name:'查询恢复历史',exact:true}).click();
+   await history().getByText(/恢复归档索引副本已自动合并并修复/).waitFor();
+   const repaired=await page.evaluate(()=>window.flsRestoreHistoryVerification.maintenance);
+   assert.equal(repaired.event_id,pendingMaintenance.event_id);assert.equal(repaired.required,false);
+   await archivedRow.getByRole('button',{name:'核对此请求',exact:true}).click();
+   await recovery().getByText(/已归档，不会再次覆盖目录/).waitFor();
    await recovery().getByRole('button',{name:'确认已读并清除维护提示',exact:true}).click();
    await recovery().getByText(/维护提示已确认清除/).waitFor();
    const cleared=await (await page.request.get(base+'/api/backup/restore-history?limit=100&offset=0',{headers})).json();
@@ -778,7 +877,9 @@ const {chromium}=require(process.env.FLS_PLAYWRIGHT_CORE);
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.FLS_CHROMIUM,args:['--no-sandbox']});
  try{
-  for(const viewport of [{width:390,height:844},{width:1280,height:800}]){
+  const width=Number(process.env.FLS_BACKUP_RESTORE_VIEWPORT);
+  assert.ok(width===390||width===1280);
+  for(const viewport of [{width,height:width===390?844:800}]){
    const context=await browser.newContext({viewport}),page=await context.newPage();
    page.on('dialog',d=>d.accept());const errors=[];page.on('pageerror',e=>errors.push(e.message));
    const base=process.env.FLS_UI_BASE,headers={'X-Token':process.env.FLS_UI_TOKEN};
@@ -798,7 +899,20 @@ const {chromium}=require(process.env.FLS_PLAYWRIGHT_CORE);
    await upload().evaluate(form=>{const input=document.createElement('input');input.type='hidden';input.name='restore_items';input.value='bad';form.append(input);});
    assert.equal((await submit(upload(),'/backup/import')).status(),400);
    assert.equal((await state()).restores,initial);
-   await page.goto(base+'/backup');await page.getByRole('button',{name:'核对后开始新的恢复',exact:true}).click();
+   await page.goto(base+'/backup');
+   const invalidRecovery=page.locator('#backupRestoreRecovery');
+   await invalidRecovery.getByRole('button',{name:'核对恢复历史',exact:true}).waitFor();
+   const invalidRaw=await page.evaluate(()=>sessionStorage.getItem('fls-backup-restore'));
+   assert.ok(JSON.parse(invalidRaw).restore_items.includes('bad'));
+   assert.equal(await invalidRecovery.getByRole('button',{name:'核对后开始新的恢复',exact:true}).count(),0);
+   assert.equal(await invalidRecovery.getByRole('button',{name:'确认清理已核对状态',exact:true}).count(),0);
+   await invalidRecovery.getByRole('button',{name:'核对恢复历史',exact:true}).click();
+   await invalidRecovery.getByRole('button',{name:'确认清理已核对状态',exact:true}).waitFor();
+   assert.equal(await page.evaluate(()=>sessionStorage.getItem('fls-backup-restore')),invalidRaw);
+   await invalidRecovery.getByRole('button',{name:'确认清理已核对状态',exact:true}).click();
+   assert.equal(await page.evaluate(()=>sessionStorage.getItem('fls-backup-restore')),null);
+   assert.equal(await page.evaluate(()=>sessionStorage.getItem('fls-backup-restore-corrupt')),null);
+   assert.equal((await state()).restores,initial);
    await upload().locator('[name="file"]').setInputFiles(archive);
    await fixture({reload:true});assert.equal((await submit(upload(),'/backup/import')).status(),503);
    assert.equal((await state()).restores,initial+1);assert.equal((await state()).script,"print('restored')");

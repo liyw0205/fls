@@ -1208,6 +1208,7 @@ def dashboard():
 {environment_table}
 
 <script>
+(function(){{
 const FLS_DASHBOARD_RUNTIME_INTERVAL_MS = 3000;
 let flsDashboardRuntimeBlocked = false;
 
@@ -1329,6 +1330,7 @@ if(flsDashboardRetry){{
 
 flsDashboardRefreshRuntime();
 flsDashboardStartRuntimeTimer();
+}})();
 </script>
 """
     return layout("仪表盘", "dashboard", body)

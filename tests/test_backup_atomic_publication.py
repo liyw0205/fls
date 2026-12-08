@@ -2,6 +2,7 @@ import io
 import tarfile
 import threading
 import unittest
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,16 @@ from tests.test_notify_action_recovery import isolated_app
 
 
 class BackupAtomicPublicationTests(unittest.TestCase):
+    @contextmanager
+    def inject_publication(self, backup, wrap):
+        operations = [(backup.os, "rename")] if backup.os.name == "nt" else [(backup, "rename_no_replace")]
+        if backup.os.name != "nt" and hasattr(backup.os, "link"):
+            operations.append((backup.os, "link"))
+        with ExitStack() as patches:
+            for owner, name in operations:
+                patches.enter_context(patch.object(owner, name, wrap(getattr(owner, name))))
+            yield
+
     def seed(self, base):
         from fls_manager.routes.backup import _common as backup
         script = base / "scripts/atomic.py"
@@ -116,27 +127,32 @@ class BackupAtomicPublicationTests(unittest.TestCase):
         for mode in ("before", "after", "unreadable"):
             with self.subTest(mode=mode), isolated_app() as (app, base):
                 backup, _ = self.seed(base)
-                link, lstat = backup.os.link, Path.lstat
+                lstat = Path.lstat
                 published = False
 
-                def publish(source, target, *args, **kwargs):
-                    nonlocal published
-                    if Path(source).suffix == ".part":
-                        if mode != "before":
-                            link(source, target, *args, **kwargs)
-                        published = True
-                        raise OSError("fixture publication acknowledgement fault")
-                    return link(source, target, *args, **kwargs)
+                def inject(operation):
+                    def publish(source, target, *args, **kwargs):
+                        nonlocal published
+                        if Path(source).suffix == ".part":
+                            if mode != "before":
+                                result = operation(source, target, *args, **kwargs)
+                                if result is False:
+                                    return result
+                            published = True
+                            raise OSError("fixture publication acknowledgement fault")
+                        return operation(source, target, *args, **kwargs)
+                    return publish
 
                 def check(path, *args, **kwargs):
                     if published and mode == "unreadable" and path.name.endswith(".tar.gz"):
                         raise PermissionError("fixture archive confirmation unavailable")
                     return lstat(path, *args, **kwargs)
 
-                with patch.object(backup, "write_dependencies_file"), patch.object(backup.os, "link", side_effect=publish), patch.object(Path, "lstat", check), patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()) as start:
+                with patch.object(backup, "write_dependencies_file"), self.inject_publication(backup, inject), patch.object(Path, "lstat", check), patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()) as start:
                     self.assertEqual(self.create(app).status_code, 200)
                     self.assertEqual(self.create(app).status_code, 200)
                     start.assert_called_once()
+                self.assertTrue(published)
                 job = self.job(app)
                 self.assertEqual(job["status"], {"before": "失败", "after": "已完成", "unreadable": "结果未知"}[mode])
                 self.assertIn("fixture publication acknowledgement fault", job["error"])
@@ -198,13 +214,13 @@ class BackupAtomicPublicationTests(unittest.TestCase):
         with isolated_app() as (app, base):
             backup, _ = self.seed(base)
             target = backup.backup_dir() / "race.tar.gz"
-            link = backup.os.link
+            def inject(operation):
+                def race(source, destination, *args, **kwargs):
+                    target.write_bytes(b"concurrent archive")
+                    return operation(source, destination, *args, **kwargs)
+                return race
 
-            def race(source, destination, *args, **kwargs):
-                target.write_bytes(b"concurrent archive")
-                return link(source, destination, *args, **kwargs)
-
-            with patch.object(backup, "backup_safe_file", return_value=target), patch.object(backup, "write_dependencies_file"), patch.object(backup.os, "link", side_effect=race), patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()):
+            with patch.object(backup, "backup_safe_file", return_value=target), patch.object(backup, "write_dependencies_file"), self.inject_publication(backup, inject), patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()):
                 self.assertEqual(self.create(app).status_code, 200)
             self.assertEqual(self.job(app)["status"], "失败")
             self.assertIn("未覆盖原归档", self.job(app)["error"])

@@ -28,6 +28,83 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  backup_browser:
+    name: Linux backup browser recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install browser and fixture dependencies
+        run: |
+          python -m pip install Flask 'APScheduler<4' requests PySocks tzdata qrcode pytest pytest-subtests
+          npm install --prefix "$RUNNER_TEMP/fls-browser" --no-audit --no-fund playwright@1.58.2
+          node "$RUNNER_TEMP/fls-browser/node_modules/playwright/cli.js" install --with-deps chromium
+          echo "FLS_PLAYWRIGHT_CORE=$RUNNER_TEMP/fls-browser/node_modules/playwright-core" >> "$GITHUB_ENV"
+          node -e 'console.log("FLS_CHROMIUM=" + require(process.argv[1]).chromium.executablePath())' "$RUNNER_TEMP/fls-browser/node_modules/playwright-core" >> "$GITHUB_ENV"
+      - name: Verify dashboard polling and navigation recovery
+        env:
+          PYTHONPATH: .
+          PYTHONUTF8: '1'
+        run: python -m pytest -q tests/test_dashboard_runtime_recovery.py --junitxml="${{ runner.temp }}/dashboard-runtime.xml"
+      - name: Verify real navigation and backup recovery
+        env:
+          PYTHONPATH: .
+          PYTHONUTF8: '1'
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "backup-browser-logs"
+          output.mkdir()
+          cases = [
+              ("navigation", "FLS_BACKUP_NAVIGATION"),
+              ("restore", "FLS_BACKUP_RESTORE"),
+              ("atomic", "FLS_BACKUP_ATOMIC"),
+              ("archive-index", "FLS_BACKUP_ARCHIVE_INDEX"),
+              ("local-state", "FLS_BACKUP_RESTORE_LOCAL_STATE"),
+              ("identity", "FLS_RESTORE_IDENTITY"),
+              ("limits", "FLS_BACKUP_LIMIT_RECOVERY"),
+              ("rollback", "FLS_BACKUP_ROLLBACK_RECOVERY"),
+              ("rollback-wide", "FLS_BACKUP_ROLLBACK_RECOVERY"),
+              ("cancel", "FLS_BACKUP_CANCEL"),
+              ("requests", None),
+              ("files", None),
+          ]
+          for name, flag in cases:
+              env = dict(os.environ)
+              if flag:
+                  env[flag] = "1"
+              if name == "rollback-wide":
+                  env["FLS_BACKUP_ROLLBACK_VIEWPORT"] = "1280"
+              module = "tests.browser_backup_file_recovery" if name == "files" else "tests.browser_backup_request_recovery"
+              log_path = output / (name + ".log")
+              print("Running " + name, flush=True)
+              with log_path.open("w") as log:
+                  result = subprocess.run([sys.executable, "-m", module], env=env,
+                                          stdout=log, stderr=subprocess.STDOUT, timeout=240)
+              lines = log_path.read_text(errors="replace").splitlines()
+              print("\n".join(lines[-60:] if result.returncode else [line for line in lines if " passed " in line]))
+              if result.returncode:
+                  raise SystemExit(result.returncode)
+          PY
+      - name: Upload browser recovery logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-browser-logs
+          path: |
+            ${{ runner.temp }}/backup-browser-logs
+            ${{ runner.temp }}/dashboard-runtime.xml
+          if-no-files-found: ignore
   storage_busy:
     name: ${{ matrix.os }} native storage busy
     runs-on: ${{ matrix.os }}

@@ -742,8 +742,7 @@ async function flsDeleteBackup(filename, version, source, retryOriginal){{
     }}
 }}
 
-const initialBackupDelete = flsBackupDeletePending();
-if(initialBackupDelete) flsBackupDeleteApplyLock(true);
+if(flsBackupDeletePending()) flsBackupDeleteApplyLock(true);
 
 setTimeout(function(){{
     const pendingDelete = flsBackupDeletePending();
